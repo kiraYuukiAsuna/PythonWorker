@@ -297,8 +297,8 @@ class PythonWorkerBase(ABC):
 #     parser.add_argument('--type', type=str, default='tts',
 #                         choices=['tts', 'image', 'llm'],
 #                         help='Worker type')
-#     parser.add_argument('--port', type=int, default=1234,
-#                         help='Port number (1234 for auto)')
+#     parser.add_argument('--port', type=int, default=0,
+#                         help='Port number (0 for auto)')
 #     parser.add_argument('--host', type=str, default='127.0.0.1',
 #                         help='Host address')
 

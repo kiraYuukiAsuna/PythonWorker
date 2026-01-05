@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -51,6 +53,49 @@ namespace PythonWorkerManager
             {
                 Timeout = TimeSpan.FromMinutes(5) // 长超时时间,适合深度学习模型
             };
+        }
+
+        /// <summary>
+        /// 获取一个可用的端口号
+        /// </summary>
+        /// <param name="startPort">起始端口号(默认5000)</param>
+        /// <param name="endPort">结束端口号(默认65535)</param>
+        /// <returns>可用的端口号</returns>
+        /// <exception cref="InvalidOperationException">如果在范围内找不到可用端口</exception>
+        public static int GetAvailablePort(int startPort = 5000, int endPort = 65535)
+        {
+            // 方法1: 让系统自动分配端口
+            if (startPort == 0)
+            {
+                using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+                var assignedPort = ((IPEndPoint)socket.LocalEndPoint!).Port;
+                return assignedPort;
+            }
+
+            // 方法2: 在指定范围内查找可用端口
+            if (startPort < 1 || startPort > 65535)
+                throw new ArgumentException("起始端口必须在1-65535之间", nameof(startPort));
+
+            if (endPort < startPort || endPort > 65535)
+                throw new ArgumentException("结束端口必须大于起始端口且不超过65535", nameof(endPort));
+
+            for (int port = startPort; port <= endPort; port++)
+            {
+                try
+                {
+                    using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                    socket.Bind(new IPEndPoint(IPAddress.Loopback, port));
+                    return port;
+                }
+                catch (SocketException)
+                {
+                    // 端口被占用,继续尝试下一个
+                    continue;
+                }
+            }
+
+            throw new InvalidOperationException($"在端口范围 {startPort}-{endPort} 内未找到可用端口");
         }
 
         /// <summary>
