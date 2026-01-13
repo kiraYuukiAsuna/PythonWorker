@@ -167,158 +167,158 @@ class PythonWorkerBase(ABC):
 
 # ========== TTS Worker 示例 ==========
 
-# class TTSWorker(PythonWorkerBase):
-#     """TTS模型Worker示例"""
+class TTSWorker(PythonWorkerBase):
+    """TTS模型Worker示例"""
 
-#     def initialize(self):
-#         """加载TTS模型"""
-#         print("  [LOAD] Loading TTS model...")
-#         # 这里加载你的实际TTS模型
-#         # import torch
-#         # self.model = torch.load('tts_model.pth')
-#         # self.vocoder = load_vocoder()
+    def initialize(self):
+        """加载TTS模型"""
+        print("  [LOAD] Loading TTS model...")
+        # 这里加载你的实际TTS模型
+        # import torch
+        # self.model = torch.load('tts_model.pth')
+        # self.vocoder = load_vocoder()
 
-#         self.model_loaded = True
-#         print("  [OK] TTS model loaded successfully!")
+        self.model_loaded = True
+        print("  [OK] TTS model loaded successfully!")
 
-#     def exposed_GenerateTTSAudio(self, text: str, voice: str = "en-US",
-#                                  speed: float = 1.0) -> Dict[str, Any]:
-#         """生成TTS音频"""
-#         print(f"  [TTS] Generating TTS: '{text[:50]}...' (voice: {voice})")
+    def exposed_GenerateTTSAudio(self, text: str, voice: str = "en-US",
+                                 speed: float = 1.0) -> Dict[str, Any]:
+        """生成TTS音频"""
+        print(f"  [TTS] Generating TTS: '{text[:50]}...' (voice: {voice})")
 
-#         # 这里调用实际的TTS模型
-#         # audio_data = self.model.synthesize(text, voice, speed)
-#         # output_path = f"output_{hash(text)}.wav"
-#         # save_audio(audio_data, output_path)
+        # 这里调用实际的TTS模型
+        # audio_data = self.model.synthesize(text, voice, speed)
+        # output_path = f"output_{hash(text)}.wav"
+        # save_audio(audio_data, output_path)
 
-#         # 模拟返回结果
-#         return {
-#             "file_path": f"output_{hash(text)}.wav",
-#             "duration": len(text) * 0.1,
-#             "sample_rate": 22050,
-#             "voice": voice,
-#             "text_length": len(text)
-#         }
+        # 模拟返回结果
+        return {
+            "file_path": f"output_{hash(text)}.wav",
+            "duration": len(text) * 0.1,
+            "sample_rate": 22050,
+            "voice": voice,
+            "text_length": len(text)
+        }
 
-#     def exposed_GetVoices(self) -> list:
-#         """获取可用的声音列表"""
-#         return [
-#             {"id": "en-US-male", "name": "English US Male"},
-#             {"id": "en-US-female", "name": "English US Female"},
-#             {"id": "zh-CN-female", "name": "Chinese Female"},
-#             {"id": "ja-JP-female", "name": "Japanese Female"}
-#         ]
+    def exposed_GetVoices(self) -> list:
+        """获取可用的声音列表"""
+        return [
+            {"id": "en-US-male", "name": "English US Male"},
+            {"id": "en-US-female", "name": "English US Female"},
+            {"id": "zh-CN-female", "name": "Chinese Female"},
+            {"id": "ja-JP-female", "name": "Japanese Female"}
+        ]
 
-#     def exposed_GetCharacterName(self, text: str) -> list:
-#         return ["Alice", "Bob", "Charlie"]
+    def exposed_GetCharacterName(self, text: str) -> list:
+        return ["Alice", "Bob", "Charlie"]
 
-#     def exposed_BatchGenerate(self, texts: list, voice: str = "en-US") -> list:
-#         """批量生成音频"""
-#         results = []
-#         for text in texts:
-#             result = self.exposed_GenerateTTSAudio(text, voice)
-#             results.append(result)
-#         return results
+    def exposed_BatchGenerate(self, texts: list, voice: str = "en-US") -> list:
+        """批量生成音频"""
+        results = []
+        for text in texts:
+            result = self.exposed_GenerateTTSAudio(text, voice)
+            results.append(result)
+        return results
 
 
 # ========== 图像处理 Worker 示例 ==========
 
-# class ImageProcessingWorker(PythonWorkerBase):
-#     """图像处理Worker示例"""
+class ImageProcessingWorker(PythonWorkerBase):
+    """图像处理Worker示例"""
 
-#     def initialize(self):
-#         print("  Loading image processing model...")
-#         # import cv2
-#         # import torch
-#         # self.model = torch.load('image_model.pth')
-#         print("  Image model loaded!")
+    def initialize(self):
+        print("  Loading image processing model...")
+        # import cv2
+        # import torch
+        # self.model = torch.load('image_model.pth')
+        print("  Image model loaded!")
 
-#     def exposed_ProcessImage(self, image_path: str, operation: str = "enhance") -> Dict:
-#         """处理单张图像"""
-#         print(f"  Processing: {image_path} ({operation})")
+    def exposed_ProcessImage(self, image_path: str, operation: str = "enhance") -> Dict:
+        """处理单张图像"""
+        print(f"  Processing: {image_path} ({operation})")
 
-#         # 实际的图像处理逻辑
-#         # image = cv2.imread(image_path)
-#         # processed = self.model.process(image, operation)
-#         # output_path = f"processed_{image_path}"
-#         # cv2.imwrite(output_path, processed)
+        # 实际的图像处理逻辑
+        # image = cv2.imread(image_path)
+        # processed = self.model.process(image, operation)
+        # output_path = f"processed_{image_path}"
+        # cv2.imwrite(output_path, processed)
 
-#         return {
-#             "input_path": image_path,
-#             "output_path": f"processed_{image_path}",
-#             "operation": operation,
-#             "status": "success"
-#         }
+        return {
+            "input_path": image_path,
+            "output_path": f"processed_{image_path}",
+            "operation": operation,
+            "status": "success"
+        }
 
-#     def exposed_BatchProcess(self, image_paths: list, operation: str = "enhance") -> list:
-#         """批量处理图像"""
-#         return [self.exposed_ProcessImage(path, operation) for path in image_paths]
+    def exposed_BatchProcess(self, image_paths: list, operation: str = "enhance") -> list:
+        """批量处理图像"""
+        return [self.exposed_ProcessImage(path, operation) for path in image_paths]
 
-#     def exposed_GetSupportedOperations(self) -> list:
-#         """获取支持的操作列表"""
-#         return ["enhance", "denoise", "upscale", "colorize", "segment"]
+    def exposed_GetSupportedOperations(self) -> list:
+        """获取支持的操作列表"""
+        return ["enhance", "denoise", "upscale", "colorize", "segment"]
 
 
 # ========== LLM Worker 示例 ==========
 
-# class LLMWorker(PythonWorkerBase):
-#     """大语言模型Worker示例"""
+class LLMWorker(PythonWorkerBase):
+    """大语言模型Worker示例"""
 
-#     def initialize(self):
-#         print("  Loading LLM...")
-#         # from transformers import AutoModelForCausalLM, AutoTokenizer
-#         # self.model = AutoModelForCausalLM.from_pretrained("model_name")
-#         # self.tokenizer = AutoTokenizer.from_pretrained("model_name")
-#         print("  LLM loaded!")
+    def initialize(self):
+        print("  Loading LLM...")
+        # from transformers import AutoModelForCausalLM, AutoTokenizer
+        # self.model = AutoModelForCausalLM.from_pretrained("model_name")
+        # self.tokenizer = AutoTokenizer.from_pretrained("model_name")
+        print("  LLM loaded!")
 
-#     def exposed_Generate(self, prompt: str, max_length: int = 100,
-#                          temperature: float = 0.7) -> Dict:
-#         """生成文本"""
-#         print(f"  Generating response for: '{prompt[:50]}...'")
+    def exposed_Generate(self, prompt: str, max_length: int = 100,
+                         temperature: float = 0.7) -> Dict:
+        """生成文本"""
+        print(f"  Generating response for: '{prompt[:50]}...'")
 
-#         # 实际的生成逻辑
-#         # inputs = self.tokenizer(prompt, return_tensors="pt")
-#         # outputs = self.model.generate(**inputs, max_length=max_length)
-#         # response = self.tokenizer.decode(outputs[0])
+        # 实际的生成逻辑
+        # inputs = self.tokenizer(prompt, return_tensors="pt")
+        # outputs = self.model.generate(**inputs, max_length=max_length)
+        # response = self.tokenizer.decode(outputs[0])
 
-#         return {
-#             "prompt": prompt,
-#             "response": f"Generated response for: {prompt}",
-#             "tokens_used": max_length
-#         }
+        return {
+            "prompt": prompt,
+            "response": f"Generated response for: {prompt}",
+            "tokens_used": max_length
+        }
 
 
 # ========== 入口点 ==========
 
-# if __name__ == "__main__":
-#     import argparse
+if __name__ == "__main__":
+    import argparse
 
-#     parser = argparse.ArgumentParser(description='Python Worker Server')
-#     parser.add_argument('--type', type=str, default='tts',
-#                         choices=['tts', 'image', 'llm'],
-#                         help='Worker type')
-#     parser.add_argument('--port', type=int, default=0,
-#                         help='Port number (0 for auto)')
-#     parser.add_argument('--host', type=str, default='127.0.0.1',
-#                         help='Host address')
+    parser = argparse.ArgumentParser(description='Python Worker Server')
+    parser.add_argument('--type', type=str, default='tts',
+                        choices=['tts', 'image', 'llm'],
+                        help='Worker type')
+    parser.add_argument('--port', type=int, default=0,
+                        help='Port number (0 for auto)')
+    parser.add_argument('--host', type=str, default='127.0.0.1',
+                        help='Host address')
 
-#     args = parser.parse_args()
+    args = parser.parse_args()
 
-#     # 根据类型创建对应的Worker
-#     workers = {
-#         'tts': TTSWorker,
-#         # 'image': ImageProcessingWorker,
-#         # 'llm': LLMWorker
-#     }
+    # 根据类型创建对应的Worker
+    workers = {
+        'tts': TTSWorker,
+        # 'image': ImageProcessingWorker,
+        # 'llm': LLMWorker
+    }
 
-#     WorkerClass = workers.get(args.type, TTSWorker)
-#     worker = WorkerClass(host=args.host, port=args.port)
+    WorkerClass = workers.get(args.type, TTSWorker)
+    worker = WorkerClass(host=args.host, port=args.port)
 
-#     try:
-#         worker.start(blocking=True)
-#     except KeyboardInterrupt:
-#         print("\n\n[INFO] Worker stopped by user")
-#     except Exception as e:
-#         print(f"\n[ERROR] Worker error: {e}")
-#         traceback.print_exc()
-#         sys.exit(1)
+    try:
+        worker.start(blocking=True)
+    except KeyboardInterrupt:
+        print("\n\n[INFO] Worker stopped by user")
+    except Exception as e:
+        print(f"\n[ERROR] Worker error: {e}")
+        traceback.print_exc()
+        sys.exit(1)
