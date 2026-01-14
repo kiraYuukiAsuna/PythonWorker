@@ -19,6 +19,7 @@ namespace PythonWorkerManager
         private readonly string _pythonScriptPath;
         private readonly string _pythonExecutable;
         private readonly List<string> _additionalArgs;
+        private readonly Dictionary<string, object> _globalVariables;
         private bool _isDisposed;
 
         /// <summary>
@@ -48,6 +49,7 @@ namespace PythonWorkerManager
             WorkerName = workerName == "" ? Path.GetFileNameWithoutExtension(pythonScriptPath) : workerName;
             _pythonExecutable = pythonExecutable;
             _additionalArgs = new List<string>();
+            _globalVariables = new Dictionary<string, object>();
 
             _httpClient = new HttpClient
             {
@@ -107,6 +109,106 @@ namespace PythonWorkerManager
         {
             _additionalArgs.Add(arg);
             return this;
+        }
+
+        /// <summary>
+        /// 设置全局变量(链式调用)
+        /// </summary>
+        /// <param name="name">变量名</param>
+        /// <param name="value">变量值</param>
+        /// <returns>返回自身以支持链式调用</returns>
+        public PythonWorker WithGlobal(string name, object value)
+        {
+            _globalVariables[name] = value;
+            return this;
+        }
+
+        /// <summary>
+        /// 批量设置全局变量(链式调用)
+        /// </summary>
+        /// <param name="globals">全局变量字典</param>
+        /// <returns>返回自身以支持链式调用</returns>
+        public PythonWorker WithGlobals(Dictionary<string, object> globals)
+        {
+            foreach (var kv in globals)
+            {
+                _globalVariables[kv.Key] = kv.Value;
+            }
+            return this;
+        }
+
+        /// <summary>
+        /// 设置单个全局变量(需要Worker已启动)
+        /// </summary>
+        /// <param name="name">变量名</param>
+        /// <param name="value">变量值</param>
+        public async Task SetGlobalAsync(string name, object value)
+        {
+            if (_isDisposed)
+            {
+                throw new ObjectDisposedException(nameof(PythonWorker));
+            }
+
+            if (string.IsNullOrEmpty(_baseUrl))
+            {
+                throw new InvalidOperationException("Worker还未启动,请先调用StartAsync()");
+            }
+
+            var request = new { name, value };
+            var json = JsonSerializer.Serialize(request);
+            var content = new StringContent(json, Encoding.UTF8, "application/json");
+
+            try
+            {
+                var response = await _httpClient.PostAsync($"{_baseUrl}/set_global", content);
+                var responseText = await response.Content.ReadAsStringAsync();
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    throw new PythonWorkerException($"设置全局变量 '{name}' 失败: {responseText}");
+                }
+            }
+            catch (HttpRequestException ex)
+            {
+                throw new PythonWorkerException($"无法与Python Worker通信: {ex.Message}", ex);
+            }
+        }
+
+        /// <summary>
+        /// 批量设置全局变量(需要Worker已启动)
+        /// </summary>
+        /// <param name="globals">全局变量字典</param>
+        public async Task SetGlobalsAsync(Dictionary<string, object> globals)
+        {
+            if (_isDisposed)
+            {
+                throw new ObjectDisposedException(nameof(PythonWorker));
+            }
+
+            if (string.IsNullOrEmpty(_baseUrl))
+            {
+                throw new InvalidOperationException("Worker还未启动,请先调用StartAsync()");
+            }
+
+            var json = JsonSerializer.Serialize(globals);
+            var content = new StringContent(json, Encoding.UTF8, "application/json");
+
+            try
+            {
+                var response = await _httpClient.PostAsync($"{_baseUrl}/set_globals", content);
+                var responseText = await response.Content.ReadAsStringAsync();
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    throw new PythonWorkerException($"批量设置全局变量失败: {responseText}");
+                }
+
+                Console.WriteLine($"已设置 {globals.Count} 个全局变量");
+            }
+            catch (HttpRequestException ex)
+            {
+                throw new PythonWorkerException($"无法与Python Worker通信: {ex.Message}", ex);
+            }
         }
 
         /// <summary>
@@ -236,6 +338,12 @@ namespace PythonWorkerManager
 
             // 等待健康检查通过
             await WaitForHealthyAsync(TimeSpan.FromSeconds(30));
+
+            // 设置预定义的全局变量
+            if (_globalVariables.Count > 0)
+            {
+                await SetGlobalsAsync(_globalVariables);
+            }
 
             Console.WriteLine($"Python Worker '{WorkerName}' 启动成功 (端口: {Port})");
         }

@@ -24,6 +24,7 @@ class PythonWorkerBase(ABC):
         CORS(self.app)  # 允许跨域请求
 
         self.functions: Dict[str, Callable] = {}
+        self.globals: Dict[str, Any] = {}  # 存储全局变量
         self.server_thread = None
         self.actual_port = None
 
@@ -52,6 +53,10 @@ class PythonWorkerBase(ABC):
         self.functions[name] = func
         print(f"[OK] Manually registered function: {name}")
 
+    def get_global(self, name: str, default: Any = None) -> Any:
+        """获取全局变量值"""
+        return self.globals.get(name, default)
+
     def _setup_routes(self):
         """设置HTTP路由"""
 
@@ -60,7 +65,8 @@ class PythonWorkerBase(ABC):
             """健康检查端点"""
             return jsonify({
                 "status": "healthy",
-                "functions": list(self.functions.keys())
+                "functions": list(self.functions.keys()),
+                "globals_count": len(self.globals)
             })
 
         @self.app.route('/call', methods=['POST'])
@@ -108,6 +114,83 @@ class PythonWorkerBase(ABC):
             """列出所有可用的函数"""
             return jsonify({
                 "functions": list(self.functions.keys())
+            })
+
+        @self.app.route('/set_global', methods=['POST'])
+        def set_global():
+            """设置单个全局变量"""
+            try:
+                data = request.get_json()
+                name = data.get('name')
+                value = data.get('value')
+
+                if not name:
+                    return jsonify({
+                        "success": False,
+                        "error": "变量名不能为空"
+                    }), 400
+
+                # 存储到全局变量字典（用于追踪）
+                self.globals[name] = value
+                # 设置到 Python 全局作用域
+                globals()[name] = value
+                print(f"[GLOBAL] Set '{name}' = {value} (in global scope)")
+
+                return jsonify({
+                    "success": True,
+                    "message": f"全局变量 '{name}' 设置成功"
+                })
+
+            except Exception as e:
+                error_msg = f"{type(e).__name__}: {str(e)}"
+                print(f"[ERROR] Failed to set global: {error_msg}")
+                return jsonify({
+                    "success": False,
+                    "error": error_msg,
+                    "traceback": traceback.format_exc()
+                }), 500
+
+        @self.app.route('/set_globals', methods=['POST'])
+        def set_globals():
+            """批量设置全局变量"""
+            try:
+                data = request.get_json()
+
+                if not isinstance(data, dict):
+                    return jsonify({
+                        "success": False,
+                        "error": "请求数据必须是字典格式"
+                    }), 400
+
+                # 批量存储全局变量
+                for name, value in data.items():
+                    self.globals[name] = value
+                    # 设置到 Python 全局作用域
+                    globals()[name] = value
+                    print(f"[GLOBAL] Set '{name}' = {value} (in global scope)")
+
+                return jsonify({
+                    "success": True,
+                    "message": f"成功设置 {len(data)} 个全局变量",
+                    "variables": list(data.keys())
+                })
+
+            except Exception as e:
+                error_msg = f"{type(e).__name__}: {str(e)}"
+                print(f"[ERROR] Failed to set globals: {error_msg}")
+                return jsonify({
+                    "success": False,
+                    "error": error_msg,
+                    "traceback": traceback.format_exc()
+                }), 500
+
+        @self.app.route('/get_globals', methods=['GET'])
+        def get_globals():
+            """获取所有已设置的全局变量"""
+            return jsonify({
+                "success": True,
+                "globals": self.globals,
+                "count": len(self.globals)
             })
 
     @abstractmethod
@@ -184,7 +267,19 @@ class TTSWorker(PythonWorkerBase):
     def exposed_GenerateTTSAudio(self, text: str, voice: str = "en-US",
                                  speed: float = 1.0) -> Dict[str, Any]:
         """生成TTS音频"""
+        # 方式1: 通过 self.get_global() 获取（带默认值）
+        model_path = self.get_global('model_path', 'default_model')
+        device = self.get_global('device', 'cpu')
+        sample_rate = self.get_global('sample_rate', 22050)
+        
+        # 方式2: 直接从全局作用域获取（如果变量已设置）
+        # model_path = globals().get('model_path', 'default_model')
+        # 或者直接访问（需要确保变量已定义）：
+        # if 'model_path' in globals():
+        #     model_path = model_path
+        
         print(f"  [TTS] Generating TTS: '{text[:50]}...' (voice: {voice})")
+        print(f"  [TTS] Using model: {model_path}, device: {device}, sample_rate: {sample_rate}")
 
         # 这里调用实际的TTS模型
         # audio_data = self.model.synthesize(text, voice, speed)
@@ -195,9 +290,11 @@ class TTSWorker(PythonWorkerBase):
         return {
             "file_path": f"output_{hash(text)}.wav",
             "duration": len(text) * 0.1,
-            "sample_rate": 22050,
+            "sample_rate": sample_rate,
             "voice": voice,
-            "text_length": len(text)
+            "text_length": len(text),
+            "model_path": model_path,
+            "device": device
         }
 
     def exposed_GetVoices(self) -> list:
@@ -219,6 +316,38 @@ class TTSWorker(PythonWorkerBase):
             result = self.exposed_GenerateTTSAudio(text, voice)
             results.append(result)
         return results
+
+    def exposed_GetConfig(self) -> Dict[str, Any]:
+        """获取当前配置（包括全局变量）"""
+        return {
+            "model_path": self.get_global('model_path', 'default_model'),
+            "device": self.get_global('device', 'cpu'),
+            "sample_rate": self.get_global('sample_rate', 22050),
+            "language": self.get_global('language', 'en-US'),
+            "all_globals": self.globals
+        }
+
+    def exposed_TestGlobalScope(self) -> Dict[str, Any]:
+        """测试全局变量是否真的在全局作用域中"""
+        result = {
+            "globals_dict": {},
+            "in_global_scope": {},
+            "can_access_directly": {}
+        }
+        
+        # 测试每个设置的全局变量
+        for name in self.globals.keys():
+            result["globals_dict"][name] = self.globals[name]
+            result["in_global_scope"][name] = name in globals()
+            
+            # 尝试直接访问
+            try:
+                value = globals().get(name, "NOT_FOUND")
+                result["can_access_directly"][name] = value
+            except Exception as e:
+                result["can_access_directly"][name] = f"ERROR: {e}"
+        
+        return result
 
 
 # ========== 图像处理 Worker 示例 ==========
