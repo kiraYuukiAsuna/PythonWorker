@@ -11,6 +11,7 @@ namespace PythonWorkerManager
         public string PythonScriptPath { get; set; }
         public string PythonExecutable { get; set; } = "python";
         public List<string> Arguments { get; set; } = new List<string>();
+        public Dictionary<string, object> Globals { get; set; } = new Dictionary<string, object>();
         public bool AutoRestart { get; set; } = true;
         public int MaxRestartAttempts { get; set; } = 3;
     }
@@ -49,6 +50,8 @@ namespace PythonWorkerManager
             {
                 worker.WithArgument(arg);
             }
+            
+            worker.WithGlobals(config.Globals);
 
             await worker.StartAsync();
             _workers[config.Name] = worker;
