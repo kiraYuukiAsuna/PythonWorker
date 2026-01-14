@@ -265,7 +265,7 @@ namespace PythonWorkerManager
             };
 
             // 构建命令行参数
-            var args = new List<string> { $"\"{_pythonScriptPath}\"" };
+            var args = new List<string> { "-u", $"\"{_pythonScriptPath}\"" };
             if (port > 0)
             {
                 args.Add($"--port {port}");
@@ -345,7 +345,44 @@ namespace PythonWorkerManager
                 await SetGlobalsAsync(_globalVariables);
             }
 
+            // 触发Python端的初始化（此时全局变量已设置完成）
+            await InitializeAsync();
+
             Console.WriteLine($"Python Worker '{WorkerName}' 启动成功 (端口: {Port})");
+        }
+
+        /// <summary>
+        /// 触发Python Worker的初始化（在设置全局变量后调用）
+        /// </summary>
+        public async Task InitializeAsync()
+        {
+            if (_isDisposed)
+            {
+                throw new ObjectDisposedException(nameof(PythonWorker));
+            }
+
+            if (string.IsNullOrEmpty(_baseUrl))
+            {
+                throw new InvalidOperationException("Worker还未启动,请先调用StartAsync()");
+            }
+
+            try
+            {
+                Console.WriteLine($"[{WorkerName}] 正在初始化 Worker...");
+                var response = await _httpClient.PostAsync($"{_baseUrl}/initialize", null);
+                var responseText = await response.Content.ReadAsStringAsync();
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    throw new PythonWorkerException($"初始化Worker失败: {responseText}");
+                }
+
+                Console.WriteLine($"[{WorkerName}] Worker初始化成功");
+            }
+            catch (HttpRequestException ex)
+            {
+                throw new PythonWorkerException($"无法与Python Worker通信: {ex.Message}", ex);
+            }
         }
 
         /// <summary>

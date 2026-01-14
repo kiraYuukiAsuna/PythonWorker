@@ -6,8 +6,14 @@ using PythonWorkerManager;
 int availablePort = PythonWorker.GetAvailablePort();
 Console.WriteLine($"找到可用端口: {availablePort}");
 
-using var ttsWorker = new PythonWorker("D:\\Dev\\MomiyaAI\\MomiyaAI.VoiceOutput\\BertVits2\\Deploy\\ONNX_Infer\\infer_V240JP.py",
-    "D:\\Dev\\MomiyaAI\\MomiyaAI.VoiceOutput\\BertVits2\\Deploy\\ONNX_Infer\\Python3.13.2\\python.exe") .WithArgument($"--port {availablePort}");
+using var ttsWorker = new PythonWorker("C:\\Users\\KiraY\\MomiyaAppData\\VoiceModel\\VoiceOutput\\BertVits2\\infer_V240ZH.py",
+    "D:\\Dev\\MomiyaAI\\MomiyaAI.VoiceOutput\\BertVits2\\Deploy\\ONNX_Infer\\Python3.13.2\\python.exe") .WithArgument($"--port {availablePort}")
+    .WithGlobals(new Dictionary<string, object>
+                    {
+                        {"__WorkingDirectoryRootPath__", "s1" },
+                        { "__PathConfig_VoiceSourceModelRootPath__", "s2" },
+                        { "__PathConfig_TTSModelName__",  "s3"}
+                    });
 
 await ttsWorker.StartAsync();
 

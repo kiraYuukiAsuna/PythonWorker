@@ -27,6 +27,7 @@ class PythonWorkerBase(ABC):
         self.globals: Dict[str, Any] = {}  # 存储全局变量
         self.server_thread = None
         self.actual_port = None
+        self.initialized = False  # 初始化状态标志
 
         # 配置日志
         log = logging.getLogger('werkzeug')
@@ -65,14 +66,54 @@ class PythonWorkerBase(ABC):
             """健康检查端点"""
             return jsonify({
                 "status": "healthy",
+                "initialized": self.initialized,
                 "functions": list(self.functions.keys()),
                 "globals_count": len(self.globals)
             })
+
+        @self.app.route('/initialize', methods=['POST'])
+        def initialize_worker():
+            """延迟初始化端点 - 在设置全局变量后调用"""
+            try:
+                if self.initialized:
+                    return jsonify({
+                        "success": True,
+                        "message": "Worker已经初始化过了"
+                    })
+
+                print("\n[INIT] 开始初始化 Worker...")
+                print(f"[INIT] 当前全局变量: {list(self.globals.keys())}")
+                
+                self.initialize()
+                self.initialized = True
+                
+                print("[OK] Worker 初始化完成!")
+                return jsonify({
+                    "success": True,
+                    "message": "Worker初始化成功",
+                    "globals_set": list(self.globals.keys())
+                })
+
+            except Exception as e:
+                error_msg = f"{type(e).__name__}: {str(e)}"
+                print(f"[ERROR] 初始化失败: {error_msg}")
+                traceback.print_exc()
+                return jsonify({
+                    "success": False,
+                    "error": error_msg,
+                    "traceback": traceback.format_exc()
+                }), 500
 
         @self.app.route('/call', methods=['POST'])
         def call_function():
             """调用Python函数的主要端点"""
             try:
+                if not self.initialized:
+                    return jsonify({
+                        "success": False,
+                        "error": "Worker还未初始化，请先调用 /initialize 端点"
+                    }), 503
+
                 data = request.get_json()
                 function_name = data.get('function')
                 arguments = data.get('arguments', {})
@@ -132,8 +173,6 @@ class PythonWorkerBase(ABC):
 
                 # 存储到全局变量字典（用于追踪）
                 self.globals[name] = value
-                # 设置到 Python 全局作用域
-                globals()[name] = value
                 print(f"[GLOBAL] Set '{name}' = {value} (in global scope)")
 
                 return jsonify({
@@ -165,8 +204,6 @@ class PythonWorkerBase(ABC):
                 # 批量存储全局变量
                 for name, value in data.items():
                     self.globals[name] = value
-                    # 设置到 Python 全局作用域
-                    globals()[name] = value
                     print(f"[GLOBAL] Set '{name}' = {value} (in global scope)")
 
                 return jsonify({
@@ -199,15 +236,15 @@ class PythonWorkerBase(ABC):
         pass
 
     def start(self, blocking: bool = True):
-        """启动HTTP服务器"""
+        """启动HTTP服务器（延迟初始化模式）"""
         print("=" * 60)
         print("[START] Starting Python Worker...")
         print("=" * 60)
 
-        # 初始化资源
-        print("\n[INIT] Initializing worker...")
-        self.initialize()
-        print("[OK] Initialization complete!")
+        # 注意：不在这里调用 initialize()！
+        # 初始化将在C#端设置全局变量后，通过 /initialize 端点触发
+        print("\n[INFO] Worker启动中（延迟初始化模式）...")
+        print("[INFO] 将在接收全局变量后通过 /initialize 端点初始化")
 
         # 启动Flask服务器
         if blocking:
@@ -267,16 +304,9 @@ class TTSWorker(PythonWorkerBase):
     def exposed_GenerateTTSAudio(self, text: str, voice: str = "en-US",
                                  speed: float = 1.0) -> Dict[str, Any]:
         """生成TTS音频"""
-        # 方式1: 通过 self.get_global() 获取（带默认值）
         model_path = self.get_global('model_path', 'default_model')
         device = self.get_global('device', 'cpu')
         sample_rate = self.get_global('sample_rate', 22050)
-        
-        # 方式2: 直接从全局作用域获取（如果变量已设置）
-        # model_path = globals().get('model_path', 'default_model')
-        # 或者直接访问（需要确保变量已定义）：
-        # if 'model_path' in globals():
-        #     model_path = model_path
         
         print(f"  [TTS] Generating TTS: '{text[:50]}...' (voice: {voice})")
         print(f"  [TTS] Using model: {model_path}, device: {device}, sample_rate: {sample_rate}")
@@ -326,28 +356,6 @@ class TTSWorker(PythonWorkerBase):
             "language": self.get_global('language', 'en-US'),
             "all_globals": self.globals
         }
-
-    def exposed_TestGlobalScope(self) -> Dict[str, Any]:
-        """测试全局变量是否真的在全局作用域中"""
-        result = {
-            "globals_dict": {},
-            "in_global_scope": {},
-            "can_access_directly": {}
-        }
-        
-        # 测试每个设置的全局变量
-        for name in self.globals.keys():
-            result["globals_dict"][name] = self.globals[name]
-            result["in_global_scope"][name] = name in globals()
-            
-            # 尝试直接访问
-            try:
-                value = globals().get(name, "NOT_FOUND")
-                result["can_access_directly"][name] = value
-            except Exception as e:
-                result["can_access_directly"][name] = f"ERROR: {e}"
-        
-        return result
 
 
 # ========== 图像处理 Worker 示例 ==========
