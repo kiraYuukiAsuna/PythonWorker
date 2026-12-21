@@ -7,8 +7,8 @@ namespace PythonWorkerManager
     /// </summary>
     public class WorkerConfig
     {
-        public string Name { get; set; }
-        public string PythonScriptPath { get; set; }
+        public string Name { get; set; } = string.Empty;
+        public string PythonScriptPath { get; set; } = string.Empty;
         public string PythonExecutable { get; set; } = "python";
         public List<string> Arguments { get; set; } = new List<string>();
         public Dictionary<string, object> Globals { get; set; } = new Dictionary<string, object>();
@@ -44,21 +44,22 @@ namespace PythonWorkerManager
 
             _configs[config.Name] = config;
 
-            var worker = new PythonWorker(config.PythonScriptPath, config.PythonExecutable, config.Name);
+            var worker = CreateWorker(config);
 
-            foreach (var arg in config.Arguments)
+            try
             {
-                worker.WithArgument(arg);
+                await worker.StartAsync();
+                _workers[config.Name] = worker;
+                _restartCounts[config.Name] = 0;
+
+                Console.WriteLine($"Worker '{config.Name}' registered and started");
+                return worker;
             }
-            
-            worker.WithGlobals(config.Globals);
-
-            await worker.StartAsync();
-            _workers[config.Name] = worker;
-            _restartCounts[config.Name] = 0;
-
-            Console.WriteLine($"Worker '{config.Name}' registered and started");
-            return worker;
+            catch
+            {
+                worker.Dispose();
+                throw;
+            }
         }
 
         /// <summary>
@@ -70,10 +71,29 @@ namespace PythonWorkerManager
             await Task.WhenAll(tasks);
         }
 
+        internal static PythonWorker CreateWorker(WorkerConfig config, PythonResolutionEnvironment? resolutionEnvironment = null)
+        {
+            ArgumentNullException.ThrowIfNull(config);
+
+            var worker = new PythonWorker(
+                config.PythonScriptPath,
+                config.PythonExecutable,
+                config.Name,
+                resolutionEnvironment);
+
+            foreach (var arg in config.Arguments)
+            {
+                worker.WithArgument(arg);
+            }
+
+            worker.WithGlobals(config.Globals);
+            return worker;
+        }
+
         /// <summary>
         /// 调用指定Worker的函数
         /// </summary>
-        public async Task<T> CallAsync<T>(string workerName, string functionName, object arguments = null)
+        public async Task<T> CallAsync<T>(string workerName, string functionName, object? arguments = null)
         {
             if (!_workers.TryGetValue(workerName, out var worker))
             {
@@ -101,7 +121,7 @@ namespace PythonWorkerManager
 
                         try
                         {
-                            await RestartWorkerAsync(workerName);
+                            worker = await RestartWorkerAsync(workerName);
                             _restartCounts[workerName] = restartCount + 1;
 
                             // 重试调用
@@ -126,7 +146,7 @@ namespace PythonWorkerManager
         /// <summary>
         /// 重启指定的Worker
         /// </summary>
-        public async Task RestartWorkerAsync(string workerName)
+        public async Task<PythonWorker> RestartWorkerAsync(string workerName)
         {
             if (_workers.TryRemove(workerName, out var oldWorker))
             {
@@ -135,17 +155,21 @@ namespace PythonWorkerManager
 
             if (_configs.TryGetValue(workerName, out var config))
             {
-                var newWorker = new PythonWorker(config.PythonScriptPath, config.PythonExecutable, config.Name);
+                var newWorker = CreateWorker(config);
 
-                foreach (var arg in config.Arguments)
+                try
                 {
-                    newWorker.WithArgument(arg);
+                    await newWorker.StartAsync();
+                    _workers[workerName] = newWorker;
+
+                    Console.WriteLine($"Worker '{workerName}' restarted successfully");
+                    return newWorker;
                 }
-
-                await newWorker.StartAsync();
-                _workers[workerName] = newWorker;
-
-                Console.WriteLine($"Worker '{workerName}' restarted successfully");
+                catch
+                {
+                    newWorker.Dispose();
+                    throw;
+                }
             }
             else
             {
@@ -204,7 +228,7 @@ namespace PythonWorkerManager
 
     public class WorkerStatus
     {
-        public string Name { get; set; }
+        public string Name { get; set; } = string.Empty;
         public bool IsHealthy { get; set; }
         public int Port { get; set; }
         public int RestartCount { get; set; }
