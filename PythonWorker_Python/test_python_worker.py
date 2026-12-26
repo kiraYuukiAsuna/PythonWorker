@@ -12,6 +12,9 @@ class SampleWorker(PythonWorkerBase):
     def initialize(self):
         self.initial = self.get_global("value")
 
+    def exposed_(self):
+        return "ignored"
+
     def exposed_echo(self, value):
         return value
 
@@ -39,7 +42,23 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(400, self.client.post("/set_globals", json={"a": 1, " ": 2}).status_code)
         self.assertEqual({}, self.worker.globals)
 
-    def test_concurrent_initialize_runs_once(self):
+    def test_register_function_validation_and_bare_exposed_ignored(self):
+        self.assertNotIn("", self.worker.functions)
+        with self.assertRaises(ValueError):
+            self.worker.register_function(" ", lambda: None)
+        with self.assertRaises(TypeError):
+            self.worker.register_function("not_callable", 123)
+
+    def test_unknown_route_and_wrong_method_return_json(self):
+        not_found = self.client.get("/unknown")
+        self.assertEqual(404, not_found.status_code)
+        self.assertFalse(not_found.json["success"])
+
+        wrong_method = self.client.get("/call")
+        self.assertEqual(405, wrong_method.status_code)
+        self.assertFalse(wrong_method.json["success"])
+
+    def test_concurrent_initialize_runs_once_and_does_not_block_health_or_503(self):
         entered = threading.Event()
         release = threading.Event()
         calls = []
@@ -53,11 +72,19 @@ class WorkerTests(unittest.TestCase):
         with ThreadPoolExecutor(2) as executor:
             first = executor.submit(self.client.post, "/initialize")
             self.assertTrue(entered.wait(2))
-            second = executor.submit(self.worker.app.test_client().post, "/initialize")
             try:
-                second.result(timeout=0.2)
-            except TimeoutError:
-                pass
+                health = self.worker.app.test_client().get("/health")
+                self.assertEqual(200, health.status_code)
+                self.assertFalse(health.json["initialized"])
+
+                unready = self.worker.app.test_client().post("/call", json={"function": "echo", "arguments": [1]})
+                self.assertEqual(503, unready.status_code)
+
+                second = executor.submit(self.worker.app.test_client().post, "/initialize")
+                try:
+                    second.result(timeout=0.2)
+                except TimeoutError:
+                    pass
             finally:
                 release.set()
             self.assertTrue(first.result().json["success"])

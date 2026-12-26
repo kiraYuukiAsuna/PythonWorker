@@ -9,6 +9,7 @@ from collections.abc import Callable
 from typing import Any
 
 from flask import Flask, jsonify, request
+from werkzeug.exceptions import HTTPException
 from werkzeug.serving import ThreadedWSGIServer
 
 
@@ -29,54 +30,75 @@ class PythonWorkerBase(ABC):
         self.server_thread = None
         self.actual_port = None
         self.initialized = False
-        self._config_lock = threading.RLock()
+        self._init_lock = threading.RLock()
+        self._state_lock = threading.Lock()
         self._server_lock = threading.Lock()
         self._server = None
 
         for name in dir(self):
             if name.startswith("exposed_"):
-                func = getattr(self, name)
-                if callable(func):
-                    self.register_function(name.removeprefix("exposed_"), func)
+                exposed_name = name.removeprefix("exposed_")
+                if exposed_name:
+                    func = getattr(self, name)
+                    if callable(func):
+                        self.register_function(exposed_name, func)
 
         self._setup_routes()
 
     def register_function(self, name: str, func: Callable):
         """手动注册一个可供客户端调用的函数。"""
-        self.functions[name] = func
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("函数名必须是非空字符串")
+        if not callable(func):
+            raise TypeError("注册对象必须可调用")
+        with self._state_lock:
+            self.functions[name] = func
 
     def get_global(self, name: str, default: Any = None) -> Any:
-        return self.globals.get(name, default)
+        with self._state_lock:
+            return self.globals.get(name, default)
+
+    def get_globals_snapshot(self) -> dict[str, Any]:
+        with self._state_lock:
+            return dict(self.globals)
 
     def _setup_routes(self):
         def failure(exc: Exception):
             return jsonify(success=False, error=f"{type(exc).__name__}: {exc}",
                            traceback=traceback.format_exc()), 500
 
+        @self.app.errorhandler(HTTPException)
+        def handle_http_exception(exc: HTTPException):
+            return jsonify(success=False, error=exc.description or exc.name), exc.code or 500
+
         @self.app.get("/health")
         def health_check():
-            return jsonify(status="healthy", initialized=self.initialized,
-                           functions=list(self.functions), globals_count=len(self.globals))
+            with self._state_lock:
+                return jsonify(status="healthy", initialized=self.initialized,
+                               functions=list(self.functions), globals_count=len(self.globals))
 
         @self.app.get("/functions")
         def list_functions():
-            return jsonify(functions=list(self.functions))
+            with self._state_lock:
+                return jsonify(functions=list(self.functions))
 
         @self.app.post("/initialize")
         def initialize_worker():
-            with self._config_lock:
+            with self._init_lock:
                 if not self.initialized:
                     try:
                         self.initialize()
                     except Exception as exc:
                         return failure(exc)
-                    self.initialized = True
-                return jsonify(success=True, globals_set=list(self.globals))
+                    with self._state_lock:
+                        self.initialized = True
+                return jsonify(success=True, globals_set=list(self.get_globals_snapshot()))
 
         @self.app.post("/call")
         def call_function():
-            if not self.initialized:
-                return jsonify(success=False, error="Worker 尚未初始化"), 503
+            with self._state_lock:
+                if not self.initialized:
+                    return jsonify(success=False, error="Worker 尚未初始化"), 503
 
             data = request.get_json(silent=True)
             if not isinstance(data, dict):
@@ -87,10 +109,12 @@ class PythonWorkerBase(ABC):
                 return jsonify(success=False, error="函数名必须是非空字符串"), 400
             if not isinstance(arguments, (dict, list)):
                 return jsonify(success=False, error="arguments 必须是对象或数组"), 400
-            if name not in self.functions:
+
+            with self._state_lock:
+                func = self.functions.get(name)
+            if func is None:
                 return jsonify(success=False, error=f"Function '{name}' not found"), 404
 
-            func = self.functions[name]
             try:
                 result = func(**arguments) if isinstance(arguments, dict) else func(*arguments)
                 return jsonify(success=True, result=result)
@@ -100,16 +124,17 @@ class PythonWorkerBase(ABC):
         @self.app.post("/set_globals")
         def set_globals():
             data = request.get_json(silent=True)
-            if not isinstance(data, dict) or any(not key.strip() for key in data):
+            if not isinstance(data, dict) or any(not isinstance(key, str) or not key.strip() for key in data):
                 return jsonify(success=False, error="请求体必须是键名非空的 JSON 对象"), 400
-            with self._config_lock:
-                self.globals.update(data)
+            with self._init_lock:
+                with self._state_lock:
+                    self.globals.update(data)
             return jsonify(success=True, variables=list(data))
 
         @self.app.get("/get_globals")
         def get_globals():
-            with self._config_lock:
-                return jsonify(success=True, globals=self.globals, count=len(self.globals))
+            snapshot = self.get_globals_snapshot()
+            return jsonify(success=True, globals=snapshot, count=len(snapshot))
 
     @abstractmethod
     def initialize(self):
@@ -148,7 +173,7 @@ class PythonWorkerBase(ABC):
             server, thread = self._server, self.server_thread
         if server is not None:
             server.shutdown()
-            if thread is not None:
+            if thread is not None and thread is not threading.current_thread():
                 thread.join()
 
 
@@ -189,12 +214,13 @@ class TTSWorker(PythonWorkerBase):
 
     def exposed_GetConfig(self) -> dict[str, Any]:
         """获取当前配置（包括全局变量）"""
+        snapshot = self.get_globals_snapshot()
         return {
-            "model_path": self.get_global('model_path', 'default_model'),
-            "device": self.get_global('device', 'cpu'),
-            "sample_rate": self.get_global('sample_rate', 22050),
-            "language": self.get_global('language', 'en-US'),
-            "all_globals": self.globals.copy()
+            "model_path": snapshot.get("model_path", "default_model"),
+            "device": snapshot.get("device", "cpu"),
+            "sample_rate": snapshot.get("sample_rate", 22050),
+            "language": snapshot.get("language", "en-US"),
+            "all_globals": snapshot
         }
 
 

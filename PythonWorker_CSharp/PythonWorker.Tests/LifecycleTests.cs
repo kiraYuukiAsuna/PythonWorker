@@ -34,11 +34,32 @@ public sealed class LifecycleTests
         var worker = await pool.RegisterWorkerAsync(Config());
         var error = await Assert.ThrowsAsync<PythonWorkerException>(() => pool.CallAsync<int>("test", "missing"));
         Assert.Contains("not found", error.Message);
+        Assert.Null(error.Traceback);
         var failure = await Assert.ThrowsAsync<PythonWorkerException>(() => pool.CallAsync<int>("test", "fail"));
         Assert.Contains("ValueError: function failed", failure.Traceback);
         await Assert.ThrowsAsync<JsonException>(() => pool.CallAsync<int>("test", "state"));
         Assert.True(worker.IsProcessAlive());
         Assert.Equal(0, pool.GetAllWorkerStatus()["test"].RestartCount);
+    }
+
+    [Fact]
+    public async Task DirectCallAfterProcessExit_ThrowsPythonWorkerException()
+    {
+        using var worker = new PythonWorker(Config().PythonScriptPath).WithGlobal("name", "初始值");
+        await worker.StartAsync(maxRetries: 1);
+        await Assert.ThrowsAsync<PythonWorkerException>(() => worker.CallFunctionAsync<int>("exit"));
+        Assert.True(SpinWait.SpinUntil(() => !worker.IsProcessAlive(), TimeSpan.FromSeconds(3)));
+        var error = await Assert.ThrowsAsync<PythonWorkerException>(() => worker.CallFunctionAsync<JsonElement>("state"));
+        Assert.Contains("已退出", error.Message);
+    }
+
+    [Fact]
+    public async Task EarlyExitBeforePortReport_IncludesExitCodeAndStderr()
+    {
+        using var worker = new PythonWorker(Config().PythonScriptPath).WithArgument("--early-exit");
+        var error = await Assert.ThrowsAsync<PythonWorkerException>(() => worker.StartAsync(maxRetries: 1));
+        Assert.Contains("(42)", error.Message);
+        Assert.Contains("fatal startup stderr line", error.Message);
     }
 
     [Fact]
@@ -65,6 +86,16 @@ public sealed class LifecycleTests
         {
             File.Delete(marker);
         }
+    }
+
+    [Fact]
+    public async Task InvalidFunctionName_DoesNotTriggerAutoRestart()
+    {
+        using var pool = new PythonWorkerPool();
+        var worker = await pool.RegisterWorkerAsync(Config());
+        worker.Dispose();
+        await Assert.ThrowsAsync<ArgumentException>(() => pool.CallAsync<int>("test", " "));
+        Assert.Equal(0, pool.GetAllWorkerStatus()["test"].RestartCount);
     }
 
     [Fact]
@@ -105,6 +136,17 @@ public sealed class LifecycleTests
     }
 
     [Fact]
+    public async Task RegisterWorkersAsync_HonorsCancellationToken()
+    {
+        using var pool = new PythonWorkerPool();
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            pool.RegisterWorkersAsync([Config()], cts.Token));
+        Assert.Empty(pool.GetAllWorkerStatus());
+    }
+
+    [Fact]
     public async Task Restart_UsesSnapshotAndSharesThePendingStart()
     {
         using var pool = new PythonWorkerPool();
@@ -123,6 +165,52 @@ public sealed class LifecycleTests
         Assert.False(first.IsProcessAlive());
         var next = await pool.CallAsync<JsonElement>("test", "state");
         Assert.Equal("初始值", next.GetProperty("initial").GetString());
+    }
+
+    [Fact]
+    public async Task ManualRestartDuringAutoRestart_ResetsBudgetAndSupportsWaitCancellation()
+    {
+        using var pool = new PythonWorkerPool();
+        var marker = Path.GetTempFileName();
+        var release = Path.Combine(Path.GetTempPath(), $"release-{Guid.NewGuid():N}.flag");
+        try
+        {
+            var config = Config();
+            config.Globals["block"] = marker;
+            config.Globals["release"] = release;
+            File.WriteAllText(release, "go");
+
+            var first = await pool.RegisterWorkerAsync(config);
+            File.Delete(release);
+            File.WriteAllText(marker, string.Empty);
+            first.Dispose();
+
+            var autoRestartCall = pool.CallAsync<JsonElement>("test", "state");
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            while (new FileInfo(marker).Length == 0)
+                await Task.Delay(20, timeout.Token);
+
+            Assert.Equal(1, pool.GetAllWorkerStatus()["test"].RestartCount);
+
+            using var waitCancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                pool.RestartWorkerAsync("test", waitCancel.Token));
+            Assert.Equal(0, pool.GetAllWorkerStatus()["test"].RestartCount);
+
+            var sharedRestart = pool.RestartWorkerAsync("test", timeout.Token);
+            File.WriteAllText(release, "go");
+
+            var restarted = await sharedRestart;
+            var state = await autoRestartCall;
+            Assert.True(restarted.IsHealthy);
+            Assert.Equal("初始值", state.GetProperty("initial").GetString());
+            Assert.Equal(0, pool.GetAllWorkerStatus()["test"].RestartCount);
+        }
+        finally
+        {
+            File.Delete(marker);
+            if (File.Exists(release)) File.Delete(release);
+        }
     }
 
     [Theory]

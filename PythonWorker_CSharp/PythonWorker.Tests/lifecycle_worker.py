@@ -1,6 +1,7 @@
 """Real subprocess for lifecycle tests. Only the tests launch this worker."""
 
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -11,7 +12,12 @@ class TestWorker(PythonWorkerBase):
     def initialize(self):
         if marker := self.get_global("block"):
             Path(marker).write_text(str(os.getpid()), encoding="utf-8")
-            time.sleep(30)
+            release = self.get_global("release")
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                if release and Path(release).exists():
+                    break
+                time.sleep(0.02)
         if self.get_global("fail"):
             raise ValueError("init failed")
         self.initial = self.get_global("name")
@@ -30,4 +36,7 @@ class TestWorker(PythonWorkerBase):
 
 
 if __name__ == "__main__":
+    if "--early-exit" in sys.argv:
+        print("fatal startup stderr line", file=sys.stderr, flush=True)
+        sys.exit(42)
     TestWorker().start()

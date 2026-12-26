@@ -6,7 +6,7 @@ public class WorkerConfig
 {
     public string Name { get; set; } = string.Empty;
     public string PythonScriptPath { get; set; } = string.Empty;
-    public string PythonExecutable { get; set; } = "python";
+    public string? PythonExecutable { get; set; }
     public List<string> Arguments { get; set; } = [];
     public Dictionary<string, object> Globals { get; set; } = [];
     public bool AutoRestart { get; set; } = true;
@@ -16,11 +16,12 @@ public class WorkerConfig
 /// <summary>按名称持有进程。每个名称同时只有一个启动任务，业务调用可以并发。</summary>
 public class PythonWorkerPool : IDisposable
 {
-    private sealed class Registration(WorkerConfig config)
+    private sealed class Registration(WorkerConfig config, PythonWorker worker, Task<PythonWorker> ready)
     {
         public WorkerConfig Config { get; } = config;
-        public PythonWorker Worker { get; set; } = CreateWorker(config);
-        public Task<PythonWorker> Ready { get; set; } = null!;
+        public PythonWorker Worker { get; set; } = worker;
+        public PythonWorker? PreviousWorker { get; set; }
+        public Task<PythonWorker> Ready { get; set; } = ready;
         public int RestartCount { get; set; }
     }
 
@@ -32,40 +33,73 @@ public class PythonWorkerPool : IDisposable
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentException.ThrowIfNullOrWhiteSpace(config.Name);
+        ArgumentException.ThrowIfNullOrWhiteSpace(config.PythonScriptPath);
+        if (config.PythonExecutable is not null)
+            ArgumentException.ThrowIfNullOrWhiteSpace(config.PythonExecutable);
+        ArgumentNullException.ThrowIfNull(config.Arguments);
+        ArgumentNullException.ThrowIfNull(config.Globals);
         ArgumentOutOfRangeException.ThrowIfNegative(config.MaxRestartAttempts);
         cancellationToken.ThrowIfCancellationRequested();
 
-        // 固定启动参数及嵌套配置，避免调用方稍后修改配置导致重启时加载不同资源。
+        // 固定脚本路径、解释器路径、启动参数及嵌套配置，避免后续工作目录或对象变更影响重启。
+        var globals = new Dictionary<string, object>(config.Globals.Count);
+        foreach (var (key, value) in config.Globals)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(key, nameof(config));
+            globals[key] = JsonSerializer.SerializeToElement(value);
+        }
+
         var snapshot = new WorkerConfig
         {
             Name = config.Name,
-            PythonScriptPath = config.PythonScriptPath,
-            PythonExecutable = config.PythonExecutable,
+            PythonScriptPath = Path.GetFullPath(config.PythonScriptPath),
+            PythonExecutable = SnapshotExecutable(config.PythonExecutable),
             Arguments = [.. config.Arguments],
-            Globals = config.Globals.ToDictionary(pair => pair.Key, pair => (object)JsonSerializer.SerializeToElement(pair.Value)),
+            Globals = globals,
             AutoRestart = config.AutoRestart,
             MaxRestartAttempts = config.MaxRestartAttempts
         };
-        Task<PythonWorker> ready;
-        lock (_sync)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_workers.ContainsKey(snapshot.Name))
-                throw new InvalidOperationException($"Worker '{snapshot.Name}' 已注册。");
 
-            var entry = new Registration(snapshot);
-            _workers.Add(snapshot.Name, entry);
-            ready = entry.Ready = StartAsync(entry, initial: true, cancellationToken);
+        var worker = CreateWorker(snapshot);
+        var tcs = CreateReadySource();
+        Registration entry;
+        try
+        {
+            lock (_sync)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (_workers.ContainsKey(snapshot.Name))
+                    throw new InvalidOperationException($"Worker '{snapshot.Name}' 已注册。");
+
+                entry = new Registration(snapshot, worker, tcs.Task);
+                _workers.Add(snapshot.Name, entry);
+            }
         }
-        return await ready.ConfigureAwait(false);
+        catch
+        {
+            worker.Dispose();
+            throw;
+        }
+
+        _ = RunStartAsync(entry, worker, previousWorker: null, initial: true, tcs, cancellationToken);
+        return await tcs.Task.ConfigureAwait(false);
     }
 
     public Task RegisterWorkersAsync(params WorkerConfig[] configs) =>
-        Task.WhenAll(configs.Select(config => RegisterWorkerAsync(config)));
+        RegisterWorkersAsync((IEnumerable<WorkerConfig>)configs);
+
+    public Task RegisterWorkersAsync(IEnumerable<WorkerConfig> configs, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(configs);
+        var tasks = configs.Select(config => RegisterWorkerAsync(config, cancellationToken)).ToArray();
+        return Task.WhenAll(tasks);
+    }
 
     internal static PythonWorker CreateWorker(WorkerConfig config, PythonResolutionEnvironment? resolutionEnvironment = null)
     {
         ArgumentNullException.ThrowIfNull(config);
+        ArgumentNullException.ThrowIfNull(config.Arguments);
+        ArgumentNullException.ThrowIfNull(config.Globals);
         var worker = new PythonWorker(config.PythonScriptPath, config.PythonExecutable, config.Name, resolutionEnvironment);
         try
         {
@@ -80,29 +114,82 @@ public class PythonWorkerPool : IDisposable
         }
     }
 
-    private async Task<PythonWorker> StartAsync(Registration entry, bool initial, CancellationToken cancellationToken)
+    private static string? SnapshotExecutable(string? executable)
     {
-        var worker = entry.Worker;
+        if (executable is null) return null;
+        string fullPath = Path.GetFullPath(executable);
+        if (Directory.Exists(fullPath) || PythonExecutableResolver.IsExplicitPath(executable, OperatingSystem.IsWindows()))
+            return fullPath;
+        return executable;
+    }
+
+    private static TaskCompletionSource<PythonWorker> CreateReadySource()
+    {
+        var tcs = new TaskCompletionSource<PythonWorker>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // 避免所有等待者取消后，后台启动失败的任务在 GC 时触发 UnobservedTaskException。
+        _ = tcs.Task.ContinueWith(
+            static task => _ = task.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        return tcs;
+    }
+
+    private async Task RunStartAsync(Registration entry, PythonWorker worker, PythonWorker? previousWorker,
+        bool initial, TaskCompletionSource<PythonWorker> tcs, CancellationToken cancellationToken)
+    {
         try
         {
-            await worker.StartAsync(maxRetries: initial ? 3 : 1, cancellationToken: cancellationToken)
-                .ConfigureAwait(false);
+            if (previousWorker != null)
+            {
+                try
+                {
+                    await Task.Run(previousWorker.Dispose).ConfigureAwait(false);
+                }
+                finally
+                {
+                    lock (_sync)
+                    {
+                        if (entry.PreviousWorker == previousWorker)
+                            entry.PreviousWorker = null;
+                    }
+                }
+            }
+
             lock (_sync)
             {
                 if (_workers.GetValueOrDefault(entry.Config.Name) != entry)
                     throw new OperationCanceledException($"Worker '{entry.Config.Name}' 已停止。");
             }
-            return worker;
-        }
-        catch
-        {
+
+            await worker.StartAsync(maxRetries: initial ? 3 : 1, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+
             lock (_sync)
             {
-                if (initial && _workers.GetValueOrDefault(entry.Config.Name) == entry)
+                if (_workers.GetValueOrDefault(entry.Config.Name) != entry)
+                    throw new OperationCanceledException($"Worker '{entry.Config.Name}' 已停止。");
+            }
+
+            tcs.TrySetResult(worker);
+        }
+        catch (Exception ex)
+        {
+            bool removed;
+            lock (_sync)
+            {
+                removed = _workers.GetValueOrDefault(entry.Config.Name) != entry;
+                if (initial && !removed)
                     _workers.Remove(entry.Config.Name);
             }
             worker.Dispose();
-            throw;
+
+            if (ex is OperationCanceledException oce)
+                tcs.TrySetCanceled(oce.CancellationToken);
+            else if (removed)
+                tcs.TrySetCanceled(CancellationToken.None);
+            else
+                tcs.TrySetException(ex);
         }
     }
 
@@ -110,8 +197,16 @@ public class PythonWorkerPool : IDisposable
     public async Task<T> CallAsync<T>(string workerName, string functionName, object? arguments = null,
         CancellationToken cancellationToken = default)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(workerName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(functionName);
         cancellationToken.ThrowIfCancellationRequested();
+
+        Registration? restartEntry = null;
+        PythonWorker? previousWorker = null;
+        PythonWorker? newWorker = null;
+        TaskCompletionSource<PythonWorker>? tcs = null;
         Task<PythonWorker> ready;
+
         lock (_sync)
         {
             var entry = GetRegistration(workerName);
@@ -119,24 +214,46 @@ public class PythonWorkerPool : IDisposable
             {
                 if (!entry.Config.AutoRestart || entry.RestartCount >= entry.Config.MaxRestartAttempts)
                     throw new PythonWorkerException($"Worker '{workerName}' 已停止，自动重启已禁用或达到上限。");
-                Restart(entry, automatic: true);
+                (previousWorker, newWorker, tcs) = BeginRestartLocked(entry, automatic: true);
+                restartEntry = entry;
             }
             ready = entry.Ready;
         }
+
+        if (restartEntry != null)
+            _ = RunStartAsync(restartEntry, newWorker!, previousWorker, initial: false, tcs!, CancellationToken.None);
 
         var worker = await ready.WaitAsync(cancellationToken).ConfigureAwait(false);
         return await worker.CallFunctionAsync<T>(functionName, arguments, cancellationToken).ConfigureAwait(false);
     }
 
-    public Task<PythonWorker> RestartWorkerAsync(string workerName)
+    public Task<PythonWorker> RestartWorkerAsync(string workerName, CancellationToken cancellationToken = default)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(workerName);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        Registration? restartEntry = null;
+        PythonWorker? previousWorker = null;
+        PythonWorker? newWorker = null;
+        TaskCompletionSource<PythonWorker>? tcs = null;
+        Task<PythonWorker> ready;
+
         lock (_sync)
         {
             var entry = GetRegistration(workerName);
+            entry.RestartCount = 0;
             if (entry.Ready.IsCompleted)
-                Restart(entry, automatic: false);
-            return entry.Ready;
+            {
+                (previousWorker, newWorker, tcs) = BeginRestartLocked(entry, automatic: false);
+                restartEntry = entry;
+            }
+            ready = entry.Ready;
         }
+
+        if (restartEntry != null)
+            _ = RunStartAsync(restartEntry, newWorker!, previousWorker, initial: false, tcs!, CancellationToken.None);
+
+        return cancellationToken.CanBeCanceled ? ready.WaitAsync(cancellationToken) : ready;
     }
 
     private Registration GetRegistration(string name)
@@ -147,25 +264,41 @@ public class PythonWorkerPool : IDisposable
             : throw new InvalidOperationException($"Worker '{name}' 未注册。");
     }
 
-    private void Restart(Registration entry, bool automatic)
+    private static (PythonWorker PreviousWorker, PythonWorker NewWorker, TaskCompletionSource<PythonWorker> ReadySource)
+        BeginRestartLocked(Registration entry, bool automatic)
     {
-        entry.Worker.Dispose();
-        entry.Worker = CreateWorker(entry.Config);
+        var previousWorker = entry.Worker;
+        var newWorker = CreateWorker(entry.Config);
+        var tcs = CreateReadySource();
+        entry.PreviousWorker = previousWorker;
+        entry.Worker = newWorker;
         entry.RestartCount = automatic ? entry.RestartCount + 1 : 0;
-        entry.Ready = StartAsync(entry, initial: false, CancellationToken.None);
+        entry.Ready = tcs.Task;
+        return (previousWorker, newWorker, tcs);
     }
 
     /// <summary>移除注册并结束进程。重新使用该名称需要再次注册。</summary>
     public void StopWorker(string workerName)
     {
-        Registration? entry;
+        ArgumentException.ThrowIfNullOrWhiteSpace(workerName);
+        PythonWorker? worker = null;
+        PythonWorker? previousWorker = null;
         lock (_sync)
-            _workers.Remove(workerName, out entry);
-        entry?.Worker.Dispose();
+        {
+            if (_workers.Remove(workerName, out var entry))
+            {
+                worker = entry.Worker;
+                previousWorker = entry.PreviousWorker;
+                entry.PreviousWorker = null;
+            }
+        }
+        previousWorker?.Dispose();
+        worker?.Dispose();
     }
 
     public bool IsWorkerHealthy(string workerName)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(workerName);
         lock (_sync)
             return _workers.TryGetValue(workerName, out var entry) && entry.Worker.IsHealthy;
     }
@@ -190,21 +323,30 @@ public class PythonWorkerPool : IDisposable
 
     public void Dispose()
     {
-        Registration[] entries;
+        List<PythonWorker> workers;
         lock (_sync)
         {
             if (_disposed) return;
             _disposed = true;
-            entries = [.. _workers.Values];
+            workers = new List<PythonWorker>(_workers.Count * 2);
+            foreach (var entry in _workers.Values)
+            {
+                if (entry.PreviousWorker != null)
+                {
+                    workers.Add(entry.PreviousWorker);
+                    entry.PreviousWorker = null;
+                }
+                workers.Add(entry.Worker);
+            }
             _workers.Clear();
         }
 
         List<Exception>? errors = null;
-        foreach (var entry in entries)
+        foreach (var worker in workers)
         {
             try
             {
-                entry.Worker.Dispose();
+                worker.Dispose();
             }
             catch (Exception ex)
             {

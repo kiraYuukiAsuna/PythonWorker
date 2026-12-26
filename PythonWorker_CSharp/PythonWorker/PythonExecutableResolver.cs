@@ -45,15 +45,14 @@ namespace PythonWorkerManager
 
     internal static class PythonExecutableResolver
     {
-        public static string Resolve(string pythonExecutable, string? scriptPath = null,
+        public static string Resolve(string? pythonExecutable = null, string? scriptPath = null,
             PythonResolutionEnvironment? environment = null)
         {
-            ArgumentException.ThrowIfNullOrWhiteSpace(pythonExecutable);
             var env = environment ?? new PythonResolutionEnvironment();
             bool windows = env.IsWindows;
             string[] names = windows ? ["python.exe", "python3.exe"] : ["python3", "python"];
 
-            if (pythonExecutable == "python")
+            if (pythonExecutable is null)
             {
                 foreach (string root in GetPythonRoots(scriptPath, env))
                 {
@@ -63,18 +62,21 @@ namespace PythonWorkerManager
             }
             else
             {
-                // 显式路径只在指定位置查找，不能在配置错误时换用其他环境。
+                ArgumentException.ThrowIfNullOrWhiteSpace(pythonExecutable);
+
+                // 显式路径只在指定位置查找，不在配置错误时换用其他环境。
                 string path = env.GetFullPath(pythonExecutable, env.CurrentDirectory);
                 if (env.DirectoryExists(path))
                     return ProbeDirectory(path, env, names) ?? throw Missing(pythonExecutable);
 
                 bool exe = pythonExecutable.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
-                if (pythonExecutable.Contains('/') || (windows && pythonExecutable.Contains('\\')))
+                if (IsExplicitPath(pythonExecutable, windows))
                 {
                     if ((!windows || exe) && env.IsExecutableFile(path))
                         return path;
                     throw Missing(pythonExecutable);
                 }
+
                 names = [windows && !exe ? pythonExecutable + ".exe" : pythonExecutable];
             }
 
@@ -88,8 +90,11 @@ namespace PythonWorkerManager
                 }
             }
 
-            throw Missing(pythonExecutable);
+            throw Missing(pythonExecutable ?? "python");
         }
+
+        internal static bool IsExplicitPath(string value, bool isWindows) =>
+            value.Contains('/') || (isWindows && (value.Contains('\\') || value.Contains(':')));
 
         private static FileNotFoundException Missing(string name) =>
             new($"找不到可执行的 Python 解释器: {name}", name);
@@ -131,8 +136,18 @@ namespace PythonWorkerManager
             foreach (var entry in path.Split(env.IsWindows ? ';' : ':', StringSplitOptions.RemoveEmptyEntries))
             {
                 var dir = env.IsWindows ? entry.Trim().Trim('"') : entry;
-                if (!string.IsNullOrWhiteSpace(dir))
-                    yield return env.GetFullPath(dir, env.CurrentDirectory);
+                if (string.IsNullOrWhiteSpace(dir)) continue;
+
+                string fullDir;
+                try
+                {
+                    fullDir = env.GetFullPath(dir, env.CurrentDirectory);
+                }
+                catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+                {
+                    continue;
+                }
+                yield return fullDir;
             }
 
             if (env.IsWindows) yield break;

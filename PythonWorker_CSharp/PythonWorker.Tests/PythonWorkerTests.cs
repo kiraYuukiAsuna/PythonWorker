@@ -47,17 +47,33 @@ public sealed class PythonWorkerTests
     }
 
     [Fact]
-    public void PublicDefaults_PreserveBarePython()
+    public void PublicDefaults_UseNullForAutoDiscoveryAndRejectWhitespace()
     {
         var ctor = typeof(PythonWorker).GetConstructor([typeof(string), typeof(string), typeof(string)]);
         Assert.NotNull(ctor);
 
         var parameters = ctor!.GetParameters();
-        Assert.Equal("python", parameters[1].DefaultValue);
-        Assert.Equal(string.Empty, parameters[2].DefaultValue);
+        Assert.Null(parameters[1].DefaultValue);
+        Assert.Null(parameters[2].DefaultValue);
 
         var config = new WorkerConfig();
-        Assert.Equal("python", config.PythonExecutable);
+        Assert.Null(config.PythonExecutable);
+
+        Assert.Throws<ArgumentException>(() => new PythonWorker("worker.py", pythonExecutable: " "));
+        Assert.Throws<ArgumentException>(() => new PythonWorker("worker.py", workerName: ""));
+        Assert.Throws<ArgumentException>(() => PythonExecutableResolver.Resolve(" "));
+    }
+
+    [Fact]
+    public void Resolve_ExplicitCommandName_SearchesPathWithoutAutoDiscovery()
+    {
+        var env = CreateMockEnv(
+            OSPlatform.Linux,
+            files: ["/srv/worker/.venv/bin/python3", "/usr/bin/python"],
+            pathEnv: "/usr/bin");
+
+        Assert.Equal("/srv/worker/.venv/bin/python3", PythonExecutableResolver.Resolve(null, "/srv/worker/app.py", env));
+        Assert.Equal("/usr/bin/python", PythonExecutableResolver.Resolve("python", "/srv/worker/app.py", env));
     }
 
     [Fact]
@@ -68,7 +84,7 @@ public sealed class PythonWorkerTests
             files: [@"C:\workers\.venv\Scripts\python.exe", @"C:\Python313\python.exe"],
             pathEnv: @"C:\Python313");
 
-        var resolved = PythonExecutableResolver.Resolve("python", @"C:\workers\tts_worker.py", env);
+        var resolved = PythonExecutableResolver.Resolve(null, @"C:\workers\tts_worker.py", env);
 
         Assert.Equal(@"C:\workers\.venv\Scripts\python.exe", resolved);
     }
@@ -81,7 +97,7 @@ public sealed class PythonWorkerTests
             files: [@"C:\Python313\python.exe"],
             pathEnv: @"C:\Windows\System32;""C:\Python313""");
 
-        var resolved = PythonExecutableResolver.Resolve("python", @"C:\workers\tts_worker.py", env);
+        var resolved = PythonExecutableResolver.Resolve(null, @"C:\workers\tts_worker.py", env);
 
         Assert.Equal(@"C:\Python313\python.exe", resolved);
     }
@@ -92,7 +108,31 @@ public sealed class PythonWorkerTests
         var env = CreateMockEnv(OSPlatform.Windows);
 
         Assert.Throws<FileNotFoundException>(() =>
-            PythonExecutableResolver.Resolve("python", @"C:\workers\tts_worker.py", env));
+            PythonExecutableResolver.Resolve(null, @"C:\workers\tts_worker.py", env));
+    }
+
+    [Fact]
+    public void Resolve_SkipsMalformedPathEntries()
+    {
+        var fileSet = new HashSet<string>([@"C:\Python313\python.exe"], StringComparer.OrdinalIgnoreCase);
+        var env = new PythonResolutionEnvironment
+        {
+            Platform = OSPlatform.Windows,
+            GetFullPath = (path, root) =>
+            {
+                if (path.Contains("bad"))
+                    throw new ArgumentException("malformed path");
+                return path.Contains(@":\") ? path : $@"{root}\{path}";
+            },
+            FileExists = fileSet.Contains,
+            DirectoryExists = _ => false,
+            IsExecutable = _ => true,
+            GetEnvironmentVariable = key => key == "PATH" ? @"C:\bad;C:\Python313" : null,
+            CurrentDirectory = @"C:\work",
+            BaseDirectory = @"C:\app"
+        };
+
+        Assert.Equal(@"C:\Python313\python.exe", PythonExecutableResolver.Resolve(null, @"C:\workers\app.py", env));
     }
 
     [Fact]
@@ -102,7 +142,7 @@ public sealed class PythonWorkerTests
             OSPlatform.OSX,
             files: ["/opt/worker/bin/python", "/opt/worker/bin/python3", "/usr/bin/python3"]);
 
-        var resolved = PythonExecutableResolver.Resolve("python", "/opt/worker/tts_worker.py", env);
+        var resolved = PythonExecutableResolver.Resolve(null, "/opt/worker/tts_worker.py", env);
 
         Assert.Equal("/opt/worker/bin/python3", resolved);
     }
@@ -114,7 +154,7 @@ public sealed class PythonWorkerTests
             OSPlatform.OSX,
             files: ["/opt/worker/bin/python"]);
 
-        var resolved = PythonExecutableResolver.Resolve("python", "/opt/worker/tts_worker.py", env);
+        var resolved = PythonExecutableResolver.Resolve(null, "/opt/worker/tts_worker.py", env);
 
         Assert.Equal("/opt/worker/bin/python", resolved);
     }
@@ -129,7 +169,7 @@ public sealed class PythonWorkerTests
 
         Assert.Equal(
             "/usr/local/bin/python3",
-            PythonExecutableResolver.Resolve("python", "/opt/worker/tts_worker.py", pathEnv));
+            PythonExecutableResolver.Resolve(null, "/opt/worker/tts_worker.py", pathEnv));
 
         var homebrewEnv = CreateMockEnv(
             OSPlatform.OSX,
@@ -138,7 +178,7 @@ public sealed class PythonWorkerTests
 
         Assert.Equal(
             "/opt/homebrew/bin/python3",
-            PythonExecutableResolver.Resolve("python", "/opt/worker/tts_worker.py", homebrewEnv));
+            PythonExecutableResolver.Resolve(null, "/opt/worker/tts_worker.py", homebrewEnv));
     }
 
     [Fact]
@@ -152,7 +192,7 @@ public sealed class PythonWorkerTests
 
         Assert.Equal(
             "/home/user/envs/momiya/bin/python3",
-            PythonExecutableResolver.Resolve("python", "/srv/worker/app.py", venvEnv));
+            PythonExecutableResolver.Resolve(null, "/srv/worker/app.py", venvEnv));
 
         var pythonOnlyOnPath = CreateMockEnv(
             OSPlatform.Linux,
@@ -161,11 +201,11 @@ public sealed class PythonWorkerTests
 
         Assert.Equal(
             "/usr/local/bin/python",
-            PythonExecutableResolver.Resolve("python", "/srv/worker/app.py", pythonOnlyOnPath));
+            PythonExecutableResolver.Resolve(null, "/srv/worker/app.py", pythonOnlyOnPath));
 
         var missingEnv = CreateMockEnv(OSPlatform.Linux, pathEnv: "/usr/bin");
         Assert.Throws<FileNotFoundException>(() =>
-            PythonExecutableResolver.Resolve("python", "/srv/worker/app.py", missingEnv));
+            PythonExecutableResolver.Resolve(null, "/srv/worker/app.py", missingEnv));
     }
 
     [Fact]
@@ -195,7 +235,7 @@ public sealed class PythonWorkerTests
             files: ["/opt/homebrew/bin/python3"]);
 
         const string scriptPath = "/Users/alice smith/Momiya Workers/tts worker.py";
-        using var worker = new PythonWorker(scriptPath, "python", "TTS", env)
+        using var worker = new PythonWorker(scriptPath, null, "TTS", env)
             .WithArgument("--type")
             .WithArgument("tts")
             .WithArgument("--model")
@@ -230,7 +270,7 @@ public sealed class PythonWorkerTests
             pathEnv: @"C:\Program Files\Python313");
 
         const string scriptPath = @"C:\Users\Alice Smith\Workers\infer worker.py";
-        using var worker = new PythonWorker(scriptPath, "python", "TTS", env)
+        using var worker = new PythonWorker(scriptPath, null, "TTS", env)
             .WithArgument("--name Foo")
             .WithArgument(@"--config ""C:\Users\Alice Smith\My Configs\app config.json""")
             .WithArgument(@"--checkpoint=C:\Users\Alice Smith\Model Weights\best.pth");
@@ -282,7 +322,7 @@ public sealed class PythonWorkerTests
             OSPlatform.Windows,
             files: [@"C:\.venv\Scripts\python.exe"]);
 
-        var resolved = PythonExecutableResolver.Resolve("python", @"C:\tts_worker.py", env);
+        var resolved = PythonExecutableResolver.Resolve(null, @"C:\tts_worker.py", env);
 
         Assert.Equal(@"C:\.venv\Scripts\python.exe", resolved);
     }
@@ -295,7 +335,7 @@ public sealed class PythonWorkerTests
             files: [@"C:\Python313\python.exe"],
             pathEnv: @"C:\Python313");
 
-        using var worker = new PythonWorker(@"C:\workers\infer.py", "python", "TTS", env)
+        using var worker = new PythonWorker(@"C:\workers\infer.py", null, "TTS", env)
             .WithArgument(@"--config=""C:\Users\Alice Smith\My Configs\app config.json""");
 
         var startInfo = worker.BuildProcessStartInfo(0);
@@ -313,7 +353,7 @@ public sealed class PythonWorkerTests
             files: [@"C:\Python313\python.exe"],
             pathEnv: @"C:\Python313");
 
-        using var worker = new PythonWorker(@"C:\workers\infer.py", "python", "TTS", env)
+        using var worker = new PythonWorker(@"C:\workers\infer.py", null, "TTS", env)
             .WithArgument("--name=O'Brien")
             .WithArgument("--prompt=Alice's voice")
             .WithArgument("""--json={"a": 1}""")
@@ -408,7 +448,7 @@ public sealed class PythonWorkerTests
             BaseDirectory = "/app"
         };
 
-        Assert.Equal("/usr/bin/python3", PythonExecutableResolver.Resolve("python", "/srv/app.py", execCheckedEnv));
+        Assert.Equal("/usr/bin/python3", PythonExecutableResolver.Resolve(null, "/srv/app.py", execCheckedEnv));
     }
 
     [Fact]
@@ -421,7 +461,7 @@ public sealed class PythonWorkerTests
 
         Assert.Equal(
             @"C:\envs\demo\Scripts\python.exe",
-            PythonExecutableResolver.Resolve("python", @"C:\workers\app.py", venvEnv));
+            PythonExecutableResolver.Resolve(null, @"C:\workers\app.py", venvEnv));
 
         var pathEnv = CreateMockEnv(
             OSPlatform.Windows,
@@ -438,6 +478,9 @@ public sealed class PythonWorkerTests
             PythonExecutableResolver.Resolve("python3", @"C:\workers\app.py", pathEnv));
         Assert.Equal(
             @"C:\Python313\python.exe",
+            PythonExecutableResolver.Resolve(null, @"C:\workers\app.py", pathEnv));
+        Assert.Equal(
+            @"C:\Python313\python.exe",
             PythonExecutableResolver.Resolve("python", @"C:\workers\app.py", pathEnv));
 
         var cmdOnlyEnv = CreateMockEnv(
@@ -446,9 +489,11 @@ public sealed class PythonWorkerTests
             pathEnv: @"C:\Git\usr\bin;C:\Shims");
 
         Assert.Throws<FileNotFoundException>(() =>
-            PythonExecutableResolver.Resolve("python", @"C:\workers\app.py", cmdOnlyEnv));
+            PythonExecutableResolver.Resolve(null, @"C:\workers\app.py", cmdOnlyEnv));
         Assert.Throws<FileNotFoundException>(() =>
             PythonExecutableResolver.Resolve(@"C:\Shims\python.cmd", @"C:\workers\app.py", cmdOnlyEnv));
+        Assert.Throws<FileNotFoundException>(() =>
+            PythonExecutableResolver.Resolve("C:python.exe", @"C:\workers\app.py", pathEnv));
     }
 
     [Fact]
@@ -463,10 +508,38 @@ public sealed class PythonWorkerTests
     }
 
     [Fact]
+    public async Task WithGlobals_And_SetGlobalsAsync_RejectInvalidKeysAtomically()
+    {
+        using var worker = new PythonWorker("worker.py");
+        Assert.Throws<ArgumentException>(() =>
+            worker.WithGlobals(new Dictionary<string, object> { ["valid"] = 1, [" "] = 2 }));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            worker.SetGlobalsAsync(new Dictionary<string, object> { ["valid"] = 1, [""] = 2 }));
+    }
+
+    [Fact]
+    public async Task RegisterWorkerAsync_ValidatesNullArgumentsAndGlobals()
+    {
+        using var pool = new PythonWorkerPool();
+        await Assert.ThrowsAsync<ArgumentNullException>(() => pool.RegisterWorkerAsync(new WorkerConfig
+        {
+            Name = "bad-args",
+            PythonScriptPath = "worker.py",
+            Arguments = null!
+        }));
+        await Assert.ThrowsAsync<ArgumentNullException>(() => pool.RegisterWorkerAsync(new WorkerConfig
+        {
+            Name = "bad-globals",
+            PythonScriptPath = "worker.py",
+            Globals = null!
+        }));
+    }
+
+    [Fact]
     public async Task StartAsync_RetryFailure_DoesNotDisposeWorkerOrHttpClient_AndDisablesProxy()
     {
         var missingScript = Path.Combine(Path.GetTempPath(), $"missing-worker-{Guid.NewGuid():N}.py");
-        using var worker = new PythonWorker(missingScript, "python", "RetryTest");
+        using var worker = new PythonWorker(missingScript, workerName: "RetryTest");
 
         Assert.False(worker.HttpClientUseProxy);
 
@@ -488,13 +561,5 @@ public sealed class PythonWorkerTests
         worker.Dispose();
         Assert.True(worker.IsDisposed);
         await Assert.ThrowsAsync<ObjectDisposedException>(() => worker.SetGlobalAsync("k", "v"));
-    }
-
-    [Fact]
-    public void PythonWorkerPool_RestartWorkerAsync_ReturnsRestartedWorkerTask()
-    {
-        var method = typeof(PythonWorkerPool).GetMethod(nameof(PythonWorkerPool.RestartWorkerAsync));
-        Assert.NotNull(method);
-        Assert.Equal(typeof(Task<PythonWorker>), method!.ReturnType);
     }
 }

@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
@@ -12,7 +13,7 @@ public class PythonWorker : IDisposable
     private readonly HttpClientHandler _handler = new() { UseProxy = false, AllowAutoRedirect = false };
     private readonly HttpClient _httpClient;
     private readonly string _pythonScriptPath;
-    private readonly string _pythonExecutable;
+    private readonly string? _pythonExecutable;
     private readonly PythonResolutionEnvironment? _resolutionEnvironment;
     private readonly List<string> _additionalArgs = [];
     private readonly Dictionary<string, object> _globalVariables = [];
@@ -45,21 +46,31 @@ public class PythonWorker : IDisposable
             return _process is { HasExited: false };
     }
 
-    public PythonWorker(string pythonScriptPath, string pythonExecutable = "python", string workerName = "")
+    public PythonWorker(string pythonScriptPath, string? pythonExecutable = null, string? workerName = null)
         : this(pythonScriptPath, pythonExecutable, workerName, null)
     {
     }
 
-    internal PythonWorker(string pythonScriptPath, string pythonExecutable, string workerName,
+    internal PythonWorker(string pythonScriptPath, string? pythonExecutable, string? workerName,
         PythonResolutionEnvironment? resolutionEnvironment)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(pythonScriptPath);
-        ArgumentException.ThrowIfNullOrWhiteSpace(pythonExecutable);
+        if (pythonExecutable is not null)
+            ArgumentException.ThrowIfNullOrWhiteSpace(pythonExecutable);
+        if (workerName is not null)
+            ArgumentException.ThrowIfNullOrWhiteSpace(workerName);
+
         _pythonScriptPath = pythonScriptPath;
-        WorkerName = workerName == "" ? Path.GetFileNameWithoutExtension(pythonScriptPath) : workerName;
+        WorkerName = workerName ?? ResolveDefaultWorkerName(pythonScriptPath);
         _pythonExecutable = pythonExecutable;
         _resolutionEnvironment = resolutionEnvironment;
         _httpClient = new HttpClient(_handler) { Timeout = TimeSpan.FromMinutes(5) };
+    }
+
+    private static string ResolveDefaultWorkerName(string pythonScriptPath)
+    {
+        var stem = Path.GetFileNameWithoutExtension(pythonScriptPath);
+        return string.IsNullOrWhiteSpace(stem) ? Path.GetFileName(pythonScriptPath) : stem;
     }
 
     private void EnsureStopped()
@@ -98,16 +109,20 @@ public class PythonWorker : IDisposable
     public PythonWorker WithGlobals(Dictionary<string, object> globals)
     {
         ArgumentNullException.ThrowIfNull(globals);
+        ValidateGlobalKeys(globals, nameof(globals));
         lock (_sync)
         {
             EnsureStopped();
             foreach (var (name, value) in globals)
-            {
-                ArgumentException.ThrowIfNullOrWhiteSpace(name);
                 _globalVariables[name] = value;
-            }
         }
         return this;
+    }
+
+    private static void ValidateGlobalKeys(Dictionary<string, object> globals, string paramName)
+    {
+        foreach (var name in globals.Keys)
+            ArgumentException.ThrowIfNullOrWhiteSpace(name, paramName);
     }
 
     internal ProcessStartInfo BuildProcessStartInfo(int port)
@@ -193,13 +208,17 @@ public class PythonWorker : IDisposable
 
     private async Task<int> StartProcessAsync(int port, CancellationToken token)
     {
-        if (!File.Exists(_pythonScriptPath))
-            throw new FileNotFoundException($"Python 脚本不存在: {_pythonScriptPath}", _pythonScriptPath);
+        var env = _resolutionEnvironment ?? new PythonResolutionEnvironment();
+        var script = env.GetFullPath(_pythonScriptPath, env.CurrentDirectory);
+        if (!env.FileExists(script))
+            throw new FileNotFoundException($"Python 脚本不存在: {script}", script);
         var info = BuildProcessStartInfo(port);
 
         var process = new Process { StartInfo = info, EnableRaisingEvents = true };
-        var reportedPort = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reportedPort = new TaskCompletionSource<(int Port, string? Error)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
         var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var errorEof = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var errors = new StringBuilder();
         process.OutputDataReceived += (_, e) =>
         {
@@ -210,10 +229,10 @@ public class PythonWorker : IDisposable
                 if (!int.TryParse(line.AsSpan(prefix.Length), NumberStyles.None, CultureInfo.InvariantCulture,
                         out int actualPort) || actualPort is < 1 or > 65535 || (port != 0 && actualPort != port))
                 {
-                    reportedPort.TrySetException(new PythonWorkerException($"Worker '{WorkerName}' 报告了无效端口。"));
+                    reportedPort.TrySetResult((0, $"Worker '{WorkerName}' 报告了无效端口。"));
                     return;
                 }
-                reportedPort.TrySetResult(actualPort);
+                reportedPort.TrySetResult((actualPort, null));
             }
             else
             {
@@ -222,7 +241,11 @@ public class PythonWorker : IDisposable
         };
         process.ErrorDataReceived += (_, e) =>
         {
-            if (e.Data is not { } line) return;
+            if (e.Data is not { } line)
+            {
+                errorEof.TrySetResult();
+                return;
+            }
             Console.Error.WriteLine($"[{WorkerName}] {line}");
             if (reportedPort.Task.IsCompleted) return;
             lock (errors)
@@ -251,17 +274,47 @@ public class PythonWorker : IDisposable
             process.BeginErrorReadLine();
         }
 
-        var signal = await Task.WhenAny(reportedPort.Task, exited.Task)
-            .WaitAsync(TimeSpan.FromSeconds(60), token).ConfigureAwait(false);
-        if (signal == exited.Task)
+        Task signal;
+        try
         {
-            // 子进程退出事件可能比 stderr 的最后一行先到达。
-            await process.WaitForExitAsync(token).WaitAsync(TimeSpan.FromSeconds(2), token).ConfigureAwait(false);
-            lock (errors)
-                throw new PythonWorkerException($"Worker '{WorkerName}' 在报告端口前退出 ({process.ExitCode})。{errors}");
+            signal = await Task.WhenAny(reportedPort.Task, exited.Task)
+                .WaitAsync(TimeSpan.FromSeconds(60), token).ConfigureAwait(false);
+        }
+        catch (TimeoutException ex)
+        {
+            throw new PythonWorkerException($"Worker '{WorkerName}' 在 60 秒内未报告监听端口。", ex);
         }
 
-        return await reportedPort.Task.ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        if (signal == exited.Task)
+        {
+            // 等待异步 stderr 读取到达 EOF，确保报错包含子进程退出前的最后输出。
+            try
+            {
+                await errorEof.Task.WaitAsync(TimeSpan.FromSeconds(2), token).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                // 子进程派生句柄仍占着 stderr 时不阻断退出报错。
+            }
+
+            int? exitCode = null;
+            lock (_sync)
+            {
+                token.ThrowIfCancellationRequested();
+                if (_process == process && process.HasExited)
+                    exitCode = process.ExitCode;
+            }
+
+            string codeText = exitCode.HasValue ? exitCode.Value.ToString(CultureInfo.InvariantCulture) : "unknown";
+            lock (errors)
+                throw new PythonWorkerException($"Worker '{WorkerName}' 在报告端口前退出 ({codeText})。{errors}");
+        }
+
+        var (boundPort, error) = await reportedPort.Task.ConfigureAwait(false);
+        if (error != null)
+            throw new PythonWorkerException(error);
+        return boundPort;
     }
 
     private async Task InitializeProcessAsync(int port, CancellationToken token)
@@ -270,9 +323,16 @@ public class PythonWorker : IDisposable
         using (var probe = CancellationTokenSource.CreateLinkedTokenSource(token))
         {
             probe.CancelAfter(TimeSpan.FromSeconds(30));
-            var health = await SendAsync(url, "/health", HttpMethod.Get, null, probe.Token).ConfigureAwait(false);
-            if (!health.TryGetProperty("status", out var status) || status.GetString() != "healthy")
-                throw new PythonWorkerException($"Worker '{WorkerName}' 健康检查失败。");
+            try
+            {
+                var health = await SendAsync(url, "/health", HttpMethod.Get, null, probe.Token).ConfigureAwait(false);
+                if (!health.TryGetProperty("status", out var status) || status.GetString() != "healthy")
+                    throw new PythonWorkerException($"Worker '{WorkerName}' 健康检查失败。");
+            }
+            catch (OperationCanceledException ex) when (!token.IsCancellationRequested)
+            {
+                throw new PythonWorkerException($"Worker '{WorkerName}' 健康检查超时。", ex);
+            }
         }
         if (_globalVariables.Count > 0)
             await SendAsync(url, "/set_globals", HttpMethod.Post, _globalVariables, token).ConfigureAwait(false);
@@ -286,8 +346,10 @@ public class PythonWorker : IDisposable
         lock (_sync)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_port == 0 || _process is not { HasExited: false })
+            if (_port == 0)
                 throw new InvalidOperationException($"Worker '{WorkerName}' 未就绪，请先等待 StartAsync() 完成。");
+            if (_process is not { HasExited: false })
+                throw new PythonWorkerException($"Worker '{WorkerName}' 进程已退出。");
             return BaseUrl(_port);
         }
     }
@@ -301,6 +363,7 @@ public class PythonWorker : IDisposable
     public async Task SetGlobalsAsync(Dictionary<string, object> globals, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(globals);
+        ValidateGlobalKeys(globals, nameof(globals));
         await SendAsync(GetReadyUrl(), "/set_globals", HttpMethod.Post, globals, cancellationToken).ConfigureAwait(false);
     }
 
@@ -337,22 +400,29 @@ public class PythonWorker : IDisposable
         {
             using var response = await _httpClient.SendAsync(request, token).ConfigureAwait(false);
             var bytes = await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false);
-            var json = JsonSerializer.Deserialize<JsonElement>(bytes);
+            JsonElement json;
+            try
+            {
+                json = JsonSerializer.Deserialize<JsonElement>(bytes);
+            }
+            catch (JsonException ex)
+            {
+                throw new PythonWorkerException($"{path} 未返回有效 JSON (HTTP {(int)response.StatusCode})。", ex);
+            }
+
             if (json.ValueKind != JsonValueKind.Object)
-                throw new PythonWorkerException($"{path} 未返回 JSON 对象。");
+                throw new PythonWorkerException($"{path} 未返回 JSON 对象 (HTTP {(int)response.StatusCode})。");
 
             if (!response.IsSuccessStatusCode || (method == HttpMethod.Post &&
                 (!json.TryGetProperty("success", out var success) || success.ValueKind != JsonValueKind.True)))
             {
                 string error = json.TryGetProperty("error", out var message) ? message.ToString() : "响应未指明成功";
-                throw new PythonWorkerException($"{path} 失败 (HTTP {(int)response.StatusCode}): {error}",
-                    json.TryGetProperty("traceback", out var trace) ? trace.ToString() : string.Empty);
+                string? traceback = json.TryGetProperty("traceback", out var trace)
+                    ? trace.ValueKind == JsonValueKind.String ? trace.GetString() : trace.ToString()
+                    : null;
+                throw new PythonWorkerException($"{path} 失败 (HTTP {(int)response.StatusCode}): {error}", traceback);
             }
             return json;
-        }
-        catch (JsonException ex)
-        {
-            throw new PythonWorkerException($"{path} 未返回有效 JSON。", ex);
         }
         catch (HttpRequestException ex)
         {
@@ -386,7 +456,7 @@ public class PythonWorker : IDisposable
                         Console.Error.WriteLine($"Worker '{WorkerName}' 未在 3 秒内退出。");
                 }
             }
-            catch (InvalidOperationException) when (process.HasExited)
+            catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or AggregateException && process.HasExited)
             {
                 // 在 HasExited 检查与 Kill 之间自行退出。
             }
@@ -423,7 +493,7 @@ public class PythonWorkerException : Exception
         Traceback = (innerException as PythonWorkerException)?.Traceback;
     }
 
-    public PythonWorkerException(string message, string traceback) : base(message)
+    public PythonWorkerException(string message, string? traceback) : base(message)
     {
         Traceback = traceback;
     }
