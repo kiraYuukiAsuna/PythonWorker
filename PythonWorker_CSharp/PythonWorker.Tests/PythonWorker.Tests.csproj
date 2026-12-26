@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\PythonWorker\PythonWorker.csproj" />
+    <None Update="lifecycle_worker.py" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

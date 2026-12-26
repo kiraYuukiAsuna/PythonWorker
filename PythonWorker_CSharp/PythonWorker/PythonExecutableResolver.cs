@@ -4,42 +4,18 @@ namespace PythonWorkerManager
 {
     internal sealed class PythonResolutionEnvironment
     {
-        private static readonly Func<string, bool> DefaultFileExists = File.Exists;
-
         public OSPlatform Platform { get; init; } = GetCurrentPlatform();
-        public Func<string, bool> FileExists { get; init; } = DefaultFileExists;
+        public Func<string, string, string> GetFullPath { get; init; } = Path.GetFullPath;
+        public Func<string, bool> FileExists { get; init; } = File.Exists;
         public Func<string, bool> DirectoryExists { get; init; } = Directory.Exists;
-        public Func<string, bool>? IsExecutable { get; init; }
+        public Func<string, bool> IsExecutable { get; init; } = HasUnixExecuteBit;
         public Func<string, string?> GetEnvironmentVariable { get; init; } = Environment.GetEnvironmentVariable;
         public string CurrentDirectory { get; init; } = Directory.GetCurrentDirectory();
         public string BaseDirectory { get; init; } = AppContext.BaseDirectory;
 
         public bool IsWindows => Platform == OSPlatform.Windows;
 
-        internal bool IsExecutableFile(string path)
-        {
-            if (!FileExists(path))
-            {
-                return false;
-            }
-
-            if (IsWindows)
-            {
-                return true;
-            }
-
-            if (IsExecutable is not null)
-            {
-                return IsExecutable(path);
-            }
-
-            if (!OperatingSystem.IsWindows() && ReferenceEquals(FileExists, DefaultFileExists))
-            {
-                return HasUnixExecuteBit(path);
-            }
-
-            return true;
-        }
+        internal bool IsExecutableFile(string path) => FileExists(path) && (IsWindows || IsExecutable(path));
 
         private static bool HasUnixExecuteBit(string path)
         {
@@ -53,7 +29,7 @@ namespace PythonWorkerManager
                 var mode = File.GetUnixFileMode(path);
                 return (mode & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0;
             }
-            catch
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 return false;
             }
@@ -69,588 +45,129 @@ namespace PythonWorkerManager
 
     internal static class PythonExecutableResolver
     {
-        public static string Resolve(
-            string? pythonExecutable,
-            string? scriptPath = null,
+        public static string Resolve(string pythonExecutable, string? scriptPath = null,
             PythonResolutionEnvironment? environment = null)
         {
+            ArgumentException.ThrowIfNullOrWhiteSpace(pythonExecutable);
             var env = environment ?? new PythonResolutionEnvironment();
-            var isWindows = env.IsWindows;
-            var candidate = pythonExecutable?.Trim();
+            bool windows = env.IsWindows;
+            string[] names = windows ? ["python.exe", "python3.exe"] : ["python3", "python"];
 
-            var preferPython3 = string.Equals(candidate, "python3", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(candidate, "python3.exe", StringComparison.OrdinalIgnoreCase);
-
-            var isBareDefault = string.IsNullOrEmpty(candidate)
-                || string.Equals(candidate, "python", StringComparison.OrdinalIgnoreCase)
-                || (isWindows && string.Equals(candidate, "python3", StringComparison.OrdinalIgnoreCase))
-                || (!isWindows && (string.Equals(candidate, "python.exe", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(candidate, "python3.exe", StringComparison.OrdinalIgnoreCase)));
-
-            if (!isBareDefault)
+            if (pythonExecutable == "python")
             {
-                if (env.IsExecutableFile(candidate!))
+                foreach (string root in GetPythonRoots(scriptPath, env))
                 {
-                    return NormalizeFullPath(candidate!, env);
+                    if (ProbeDirectory(root, env, names) is { } found)
+                        return found;
                 }
-
-                if (env.DirectoryExists(candidate!))
-                {
-                    var fromDir = ProbePythonDirectory(candidate!, env);
-                    if (fromDir != null)
-                    {
-                        return NormalizeFullPath(fromDir, env);
-                    }
-                }
-
-                // On macOS/Linux, remap Windows-configured paths like .../Scripts/python.exe or ...\python.exe
-                // to Unix bin/python3, bin/python, or default Unix Python resolution.
-                if (!isWindows && IsWindowsPythonExePath(candidate!))
-                {
-                    var remapped = TryRemapWindowsPythonPathOnUnix(candidate!, env);
-                    if (remapped != null)
-                    {
-                        return NormalizeFullPath(remapped, env);
-                    }
-
-                    return ResolveDefaultPython(scriptPath, env, preferPython3: true);
-                }
-
-                if (!ContainsDirectorySeparator(candidate!, isWindows))
-                {
-                    var fromPath = ProbePathForCommand(candidate!, env);
-                    if (fromPath != null)
-                    {
-                        return NormalizeFullPath(fromPath, env);
-                    }
-
-                    if (!isWindows)
-                    {
-                        var fromStandard = ProbeStandardUnixDirsForCommand(candidate!, env);
-                        if (fromStandard != null)
-                        {
-                            return fromStandard;
-                        }
-                    }
-                }
-
-                return candidate!;
-            }
-
-            return ResolveDefaultPython(scriptPath, env, preferPython3);
-        }
-
-        private static string ResolveDefaultPython(
-            string? scriptPath,
-            PythonResolutionEnvironment env,
-            bool preferPython3)
-        {
-            var isWindows = env.IsWindows;
-
-            // 1. Check active VIRTUAL_ENV first if set.
-            var virtualEnv = env.GetEnvironmentVariable("VIRTUAL_ENV")?.Trim();
-            if (!string.IsNullOrEmpty(virtualEnv))
-            {
-                var fromVenv = ProbePythonDirectory(virtualEnv, env);
-                if (fromVenv != null)
-                {
-                    return NormalizeFullPath(fromVenv, env);
-                }
-            }
-
-            // 2. Check script directory, current directory, and app base directory
-            //    (including direct bin/Scripts layouts and .venv/venv subdirectories).
-            foreach (var root in GetProbeRoots(scriptPath, env))
-            {
-                var direct = ProbePythonDirectory(root, env);
-                if (direct != null)
-                {
-                    return NormalizeFullPath(direct, env);
-                }
-
-                foreach (var venvName in new[] { ".venv", "venv" })
-                {
-                    var venvRoot = CombinePath(root, venvName, isWindows);
-                    var fromLocalVenv = ProbePythonDirectory(venvRoot, env);
-                    if (fromLocalVenv != null)
-                    {
-                        return NormalizeFullPath(fromLocalVenv, env);
-                    }
-                }
-            }
-
-            // 3. Search PATH.
-            string? fromPathDefault;
-            if (isWindows)
-            {
-                // On Windows, prefer .exe and only fall back to .cmd/.bat (never match extensionless POSIX wrappers).
-                var exeCandidates = preferPython3
-                    ? new[] { "python3.exe", "python.exe" }
-                    : new[] { "python.exe", "python3.exe" };
-                var scriptCandidates = preferPython3
-                    ? new[] { "python3.cmd", "python.cmd", "python3.bat", "python.bat" }
-                    : new[] { "python.cmd", "python3.cmd", "python.bat", "python3.bat" };
-
-                fromPathDefault = ProbePath(exeCandidates, env) ?? ProbePath(scriptCandidates, env);
             }
             else
             {
-                fromPathDefault = ProbePath(new[] { "python3", "python" }, env);
-            }
+                // 显式路径只在指定位置查找，不能在配置错误时换用其他环境。
+                string path = env.GetFullPath(pythonExecutable, env.CurrentDirectory);
+                if (env.DirectoryExists(path))
+                    return ProbeDirectory(path, env, names) ?? throw Missing(pythonExecutable);
 
-            if (fromPathDefault != null)
-            {
-                return NormalizeFullPath(fromPathDefault, env);
-            }
-
-            // 4. Standard macOS/Linux system and Homebrew locations (useful when GUI apps lack full PATH).
-            if (!isWindows)
-            {
-                var standardPaths = env.Platform == OSPlatform.OSX
-                    ? new[]
-                    {
-                        "/opt/homebrew/bin/python3",
-                        "/usr/local/bin/python3",
-                        "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
-                        "/usr/bin/python3",
-                        "/opt/homebrew/bin/python",
-                        "/usr/local/bin/python",
-                        "/usr/bin/python"
-                    }
-                    : new[]
-                    {
-                        "/usr/local/bin/python3",
-                        "/usr/bin/python3",
-                        "/bin/python3",
-                        "/usr/local/bin/python",
-                        "/usr/bin/python",
-                        "/bin/python"
-                    };
-
-                foreach (var standardPath in standardPaths)
+                bool exe = pythonExecutable.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+                if (pythonExecutable.Contains('/') || (windows && pythonExecutable.Contains('\\')))
                 {
-                    if (env.IsExecutableFile(standardPath))
-                    {
-                        return standardPath;
-                    }
+                    if ((!windows || exe) && env.IsExecutableFile(path))
+                        return path;
+                    throw Missing(pythonExecutable);
                 }
+                names = [windows && !exe ? pythonExecutable + ".exe" : pythonExecutable];
             }
 
-            return isWindows ? "python" : "python3";
-        }
-
-        private static bool IsWindowsPythonExePath(string path)
-        {
-            var unixLike = path.Replace('\\', '/');
-            var lastSlash = unixLike.LastIndexOf('/');
-            if (lastSlash < 0)
+            foreach (string dir in GetSearchPath(env))
             {
-                return false;
-            }
-
-            var fileName = unixLike[(lastSlash + 1)..];
-            return string.Equals(fileName, "python.exe", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(fileName, "python3.exe", StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static string? TryRemapWindowsPythonPathOnUnix(string candidate, PythonResolutionEnvironment env)
-        {
-            var unixLike = candidate.Replace('\\', '/');
-            var parentDir = GetDirectoryName(unixLike, isWindows: false);
-            if (string.IsNullOrEmpty(parentDir))
-            {
-                return null;
-            }
-
-            var probeDirs = new List<string>();
-            var normalizedParent = NormalizeFullPath(parentDir, env);
-            var parentLeaf = GetFileName(parentDir, isWindows: false);
-            if (string.Equals(parentLeaf, "Scripts", StringComparison.OrdinalIgnoreCase))
-            {
-                var venvRoot = GetDirectoryName(parentDir, isWindows: false);
-                if (!string.IsNullOrEmpty(venvRoot))
+                foreach (string name in names)
                 {
-                    probeDirs.Add(venvRoot);
-                }
-
-                var normalizedVenvRoot = GetDirectoryName(normalizedParent, isWindows: false);
-                if (!string.IsNullOrEmpty(normalizedVenvRoot)
-                    && !string.Equals(normalizedVenvRoot, venvRoot, StringComparison.Ordinal))
-                {
-                    probeDirs.Add(normalizedVenvRoot);
-                }
-            }
-
-            probeDirs.Add(parentDir);
-            if (!string.Equals(normalizedParent, parentDir, StringComparison.Ordinal))
-            {
-                probeDirs.Add(normalizedParent);
-            }
-
-            foreach (var dir in probeDirs)
-            {
-                var found = ProbePythonDirectory(dir, env);
-                if (found != null)
-                {
-                    return found;
-                }
-            }
-
-            return null;
-        }
-
-        private static string? ProbePythonDirectory(string rootDir, PythonResolutionEnvironment env)
-        {
-            var isWindows = env.IsWindows;
-            var relativeCandidates = isWindows
-                ? new[]
-                {
-                    @"Scripts\python.exe",
-                    "python.exe",
-                    @"Scripts\python3.exe",
-                    "python3.exe"
-                }
-                : new[]
-                {
-                    "bin/python3",
-                    "bin/python",
-                    "python3",
-                    "python"
-                };
-
-            foreach (var rel in relativeCandidates)
-            {
-                var fullPath = CombinePath(rootDir, rel, isWindows);
-                if (env.IsExecutableFile(fullPath))
-                {
-                    return fullPath;
-                }
-            }
-
-            return null;
-        }
-
-        private static string? ProbePathForCommand(string command, PythonResolutionEnvironment env)
-        {
-            if (env.IsWindows)
-            {
-                if (HasWindowsExecutableExtension(command))
-                {
-                    return ProbePath(new[] { command }, env);
-                }
-
-                return ProbePath(new[] { $"{command}.exe" }, env)
-                    ?? ProbePath(new[] { $"{command}.cmd", $"{command}.bat" }, env);
-            }
-
-            return ProbePath(new[] { command }, env);
-        }
-
-        private static bool HasWindowsExecutableExtension(string command) =>
-            command.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
-            || command.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase)
-            || command.EndsWith(".bat", StringComparison.OrdinalIgnoreCase);
-
-        private static string? ProbePath(IReadOnlyList<string> executableNames, PythonResolutionEnvironment env)
-        {
-            var pathValue = env.GetEnvironmentVariable("PATH");
-            if (string.IsNullOrWhiteSpace(pathValue))
-            {
-                return null;
-            }
-
-            var isWindows = env.IsWindows;
-            var separator = isWindows ? ';' : ':';
-            var entries = pathValue.Split(separator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-
-            foreach (var rawEntry in entries)
-            {
-                var entry = isWindows ? rawEntry.Trim('"') : rawEntry;
-                if (string.IsNullOrWhiteSpace(entry))
-                {
-                    continue;
-                }
-
-                foreach (var exeName in executableNames)
-                {
-                    var candidate = CombinePath(entry, exeName, isWindows);
+                    var candidate = CombinePath(dir, name, windows);
                     if (env.IsExecutableFile(candidate))
-                    {
                         return candidate;
-                    }
                 }
             }
 
-            return null;
+            throw Missing(pythonExecutable);
         }
 
-        private static string? ProbeStandardUnixDirsForCommand(string command, PythonResolutionEnvironment env)
-        {
-            var dirs = env.Platform == OSPlatform.OSX
-                ? new[] { "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin" }
-                : new[] { "/usr/local/bin", "/usr/bin", "/bin" };
+        private static FileNotFoundException Missing(string name) =>
+            new($"找不到可执行的 Python 解释器: {name}", name);
 
-            foreach (var dir in dirs)
+        private static string? ProbeDirectory(string root, PythonResolutionEnvironment env, string[] names)
+        {
+            var bin = CombinePath(root, env.IsWindows ? "Scripts" : "bin", env.IsWindows);
+            foreach (var directory in new[] { bin, root })
             {
-                var candidate = CombinePath(dir, command, isWindows: false);
-                if (env.IsExecutableFile(candidate))
+                foreach (var name in names)
                 {
-                    return candidate;
+                    var file = CombinePath(directory, name, env.IsWindows);
+                    if (env.IsExecutableFile(file))
+                        return file;
                 }
             }
-
             return null;
         }
 
-        private static IEnumerable<string> GetProbeRoots(string? scriptPath, PythonResolutionEnvironment env)
+        private static IEnumerable<string> GetPythonRoots(string? scriptPath, PythonResolutionEnvironment env)
         {
+            if (env.GetEnvironmentVariable("VIRTUAL_ENV") is { Length: > 0 } active)
+                yield return env.GetFullPath(active, env.CurrentDirectory);
+
+            var scriptDir = scriptPath == null ? null : GetDirectoryName(env.GetFullPath(scriptPath, env.CurrentDirectory), env.IsWindows);
             var comparer = env.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-            var seen = new HashSet<string>(comparer);
-
-            if (!string.IsNullOrWhiteSpace(scriptPath))
+            foreach (var root in new[] { scriptDir, env.CurrentDirectory, env.BaseDirectory }.Distinct(comparer))
             {
-                var normalizedScriptPath = NormalizeFullPath(scriptPath, env);
-                var scriptDir = GetDirectoryName(normalizedScriptPath, env.IsWindows);
-                if (!string.IsNullOrWhiteSpace(scriptDir))
-                {
-                    var normalizedScriptDir = TrimTrailingSeparators(scriptDir, env.IsWindows);
-                    if (seen.Add(normalizedScriptDir))
-                    {
-                        yield return normalizedScriptDir;
-                    }
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(env.CurrentDirectory))
-            {
-                var current = TrimTrailingSeparators(env.CurrentDirectory, env.IsWindows);
-                if (!string.IsNullOrEmpty(current) && seen.Add(current))
-                {
-                    yield return current;
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(env.BaseDirectory))
-            {
-                var baseDir = TrimTrailingSeparators(env.BaseDirectory, env.IsWindows);
-                if (!string.IsNullOrEmpty(baseDir) && seen.Add(baseDir))
-                {
-                    yield return baseDir;
-                }
+                if (string.IsNullOrWhiteSpace(root)) continue;
+                yield return root;
+                yield return CombinePath(root, ".venv", env.IsWindows);
+                yield return CombinePath(root, "venv", env.IsWindows);
             }
         }
 
-        internal static string NormalizeFullPath(string path, PythonResolutionEnvironment env)
+        private static IEnumerable<string> GetSearchPath(PythonResolutionEnvironment env)
         {
-            if (string.IsNullOrWhiteSpace(path))
+            var path = env.GetEnvironmentVariable("PATH") ?? "";
+            foreach (var entry in path.Split(env.IsWindows ? ';' : ':', StringSplitOptions.RemoveEmptyEntries))
             {
-                return path;
+                var dir = env.IsWindows ? entry.Trim().Trim('"') : entry;
+                if (!string.IsNullOrWhiteSpace(dir))
+                    yield return env.GetFullPath(dir, env.CurrentDirectory);
             }
 
-            var isWindows = env.IsWindows;
-            if (isWindows == OperatingSystem.IsWindows())
+            if (env.IsWindows) yield break;
+            if (env.Platform == OSPlatform.OSX)
             {
-                var baseDir = string.IsNullOrWhiteSpace(env.CurrentDirectory)
-                    ? Directory.GetCurrentDirectory()
-                    : env.CurrentDirectory;
-                return Path.GetFullPath(path, baseDir);
+                yield return "/opt/homebrew/bin";
+                yield return "/Library/Frameworks/Python.framework/Versions/Current/bin";
             }
-
-            var combined = IsPathRootedForPlatform(path, isWindows)
-                ? path
-                : CombinePath(env.CurrentDirectory, path, isWindows);
-            return NormalizePathSegments(combined, isWindows);
+            yield return "/usr/local/bin";
+            yield return "/usr/bin";
+            yield return "/bin";
         }
 
-        private static bool IsPathRootedForPlatform(string path, bool isWindows)
+        internal static string GetDirectoryName(string path, bool isWindows)
         {
-            if (string.IsNullOrEmpty(path))
-            {
-                return false;
-            }
-
-            if (!isWindows)
-            {
-                return path[0] == '/';
-            }
-
-            if (path.Length >= 3 && char.IsLetter(path[0]) && path[1] == ':' && (path[2] == '\\' || path[2] == '/'))
-            {
-                return true;
-            }
-
-            return path.StartsWith(@"\\", StringComparison.Ordinal) || path.StartsWith("//", StringComparison.Ordinal);
-        }
-
-        private static string NormalizePathSegments(string path, bool isWindows)
-        {
-            if (!isWindows)
-            {
-                var isRooted = path.StartsWith('/');
-                var segments = new List<string>();
-                foreach (var part in path.Split('/'))
-                {
-                    if (part.Length == 0 || part == ".")
-                    {
-                        continue;
-                    }
-
-                    if (part == "..")
-                    {
-                        if (segments.Count > 0 && segments[^1] != "..")
-                        {
-                            segments.RemoveAt(segments.Count - 1);
-                        }
-                        else if (!isRooted)
-                        {
-                            segments.Add(part);
-                        }
-                    }
-                    else
-                    {
-                        segments.Add(part);
-                    }
-                }
-
-                if (isRooted)
-                {
-                    return "/" + string.Join('/', segments);
-                }
-
-                return segments.Count == 0 ? "." : string.Join('/', segments);
-            }
-
-            var normalized = path.Replace('/', '\\');
-            var prefix = string.Empty;
-            var rest = normalized;
-
-            if (normalized.Length >= 3 && char.IsLetter(normalized[0]) && normalized[1] == ':' && normalized[2] == '\\')
-            {
-                prefix = normalized[..3];
-                rest = normalized[3..];
-            }
-            else if (normalized.StartsWith(@"\\", StringComparison.Ordinal))
-            {
-                prefix = @"\\";
-                rest = normalized[2..];
-            }
-
-            var winSegments = new List<string>();
-            foreach (var part in rest.Split('\\'))
-            {
-                if (part.Length == 0 || part == ".")
-                {
-                    continue;
-                }
-
-                if (part == "..")
-                {
-                    if (winSegments.Count > 0 && winSegments[^1] != "..")
-                    {
-                        winSegments.RemoveAt(winSegments.Count - 1);
-                    }
-                    else if (string.IsNullOrEmpty(prefix))
-                    {
-                        winSegments.Add(part);
-                    }
-                }
-                else
-                {
-                    winSegments.Add(part);
-                }
-            }
-
-            if (!string.IsNullOrEmpty(prefix))
-            {
-                return prefix + string.Join('\\', winSegments);
-            }
-
-            return winSegments.Count == 0 ? "." : string.Join('\\', winSegments);
-        }
-
-        internal static string GetDirectoryName(string? path, bool isWindows)
-        {
-            if (string.IsNullOrWhiteSpace(path))
-            {
-                return string.Empty;
-            }
-
-            var lastSlash = path.LastIndexOf('/');
-            var lastBackslash = isWindows ? path.LastIndexOf('\\') : -1;
-            var lastSep = Math.Max(lastSlash, lastBackslash);
-            if (lastSep < 0)
-            {
-                return string.Empty;
-            }
-
-            if (lastSep == 0 && !isWindows)
-            {
-                return "/";
-            }
-
-            if (isWindows && lastSep == 2 && path.Length >= 3 && path[1] == ':')
-            {
-                return path[..3];
-            }
-
-            return path[..lastSep];
-        }
-
-        private static string GetFileName(string path, bool isWindows)
-        {
-            var trimmed = TrimTrailingSeparators(path, isWindows);
-            var lastSlash = trimmed.LastIndexOf('/');
-            var lastBackslash = isWindows ? trimmed.LastIndexOf('\\') : -1;
-            var lastSep = Math.Max(lastSlash, lastBackslash);
-            return lastSep < 0 ? trimmed : trimmed[(lastSep + 1)..];
+            int index = isWindows ? path.LastIndexOfAny(['/', '\\']) : path.LastIndexOf('/');
+            if (index < 0) return string.Empty;
+            if (index == 0 || (isWindows && index == 2 && path[1] == ':'))
+                return path[..(index + 1)];
+            return path[..index];
         }
 
         private static string CombinePath(string directory, string child, bool isWindows)
         {
-            var sep = isWindows ? '\\' : '/';
-            var normalizedChild = isWindows
-                ? child.Replace('/', '\\').TrimStart('\\')
-                : child.Replace('\\', '/').TrimStart('/');
-
-            var trimmedDir = TrimTrailingSeparators(directory, isWindows);
-            if (string.IsNullOrEmpty(trimmedDir))
-            {
-                return normalizedChild;
-            }
-
-            return trimmedDir.EndsWith(sep)
-                ? $"{trimmedDir}{normalizedChild}"
-                : $"{trimmedDir}{sep}{normalizedChild}";
+            char separator = isWindows ? '\\' : '/';
+            var root = TrimTrailingSeparators(directory, isWindows);
+            return root.EndsWith(separator) ? root + child : root + separator + child;
         }
 
         internal static string TrimTrailingSeparators(string path, bool isWindows)
         {
-            if (string.IsNullOrEmpty(path))
-            {
-                return path;
-            }
-
-            if (!isWindows)
-            {
-                var trimmed = path.TrimEnd('/');
-                return trimmed.Length == 0 && path[0] == '/' ? "/" : trimmed;
-            }
-
-            if (path.Length == 3 && path[1] == ':' && (path[2] == '\\' || path[2] == '/'))
-            {
-                return $"{path[..2]}\\";
-            }
-
-            var winTrimmed = path.TrimEnd('/', '\\');
-            if (winTrimmed.Length == 2 && winTrimmed[1] == ':')
-            {
-                return $"{winTrimmed}\\";
-            }
-
-            return winTrimmed;
+            var trimmed = isWindows ? path.TrimEnd('/', '\\') : path.TrimEnd('/');
+            if (!isWindows && trimmed.Length == 0 && path.Length > 0) return "/";
+            if (isWindows && trimmed.Length == 2 && trimmed[1] == ':') return trimmed + @"\";
+            return trimmed;
         }
-
-        private static bool ContainsDirectorySeparator(string path, bool isWindows) =>
-            isWindows ? (path.Contains('/') || path.Contains('\\')) : path.Contains('/');
     }
 }

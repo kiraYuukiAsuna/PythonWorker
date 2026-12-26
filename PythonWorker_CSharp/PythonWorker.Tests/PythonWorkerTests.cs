@@ -19,10 +19,21 @@ public sealed class PythonWorkerTests
         var fileSet = new HashSet<string>(files ?? [], comparer);
         var dirSet = new HashSet<string>(directories ?? [], comparer);
 
+        string GetFullPath(string path, string root)
+        {
+            if ((platform == OSPlatform.Windows) == OperatingSystem.IsWindows())
+                return Path.GetFullPath(path, root);
+            if (platform == OSPlatform.Windows)
+                return path.Contains(@":\") ? path : $@"{root}\{path}";
+            return path.StartsWith('/') ? path : $"{root}/{path}";
+        }
+
         return new PythonResolutionEnvironment
         {
             Platform = platform,
+            GetFullPath = GetFullPath,
             FileExists = fileSet.Contains,
+            IsExecutable = _ => true,
             DirectoryExists = dirSet.Contains,
             GetEnvironmentVariable = key => key switch
             {
@@ -76,13 +87,12 @@ public sealed class PythonWorkerTests
     }
 
     [Fact]
-    public void Resolve_Windows_ReturnsPythonFallbackWhenNotFound()
+    public void Resolve_Windows_ReportsMissingInterpreter()
     {
         var env = CreateMockEnv(OSPlatform.Windows);
 
-        var resolved = PythonExecutableResolver.Resolve("python", @"C:\workers\tts_worker.py", env);
-
-        Assert.Equal("python", resolved);
+        Assert.Throws<FileNotFoundException>(() =>
+            PythonExecutableResolver.Resolve("python", @"C:\workers\tts_worker.py", env));
     }
 
     [Fact]
@@ -154,8 +164,7 @@ public sealed class PythonWorkerTests
             PythonExecutableResolver.Resolve("python", "/srv/worker/app.py", pythonOnlyOnPath));
 
         var missingEnv = CreateMockEnv(OSPlatform.Linux, pathEnv: "/usr/bin");
-        Assert.Equal(
-            "python3",
+        Assert.Throws<FileNotFoundException>(() =>
             PythonExecutableResolver.Resolve("python", "/srv/worker/app.py", missingEnv));
     }
 
@@ -213,7 +222,7 @@ public sealed class PythonWorkerTests
     }
 
     [Fact]
-    public void BuildProcessStartInfo_Windows_SplitsLegacyFlagStringsAndPreservesQuotedSpaces()
+    public void BuildProcessStartInfo_Windows_ForwardsEachArgumentVerbatim()
     {
         var env = CreateMockEnv(
             OSPlatform.Windows,
@@ -222,7 +231,7 @@ public sealed class PythonWorkerTests
 
         const string scriptPath = @"C:\Users\Alice Smith\Workers\infer worker.py";
         using var worker = new PythonWorker(scriptPath, "python", "TTS", env)
-            .WithArgument("--port 5050")
+            .WithArgument("--name Foo")
             .WithArgument(@"--config ""C:\Users\Alice Smith\My Configs\app config.json""")
             .WithArgument(@"--checkpoint=C:\Users\Alice Smith\Model Weights\best.pth");
 
@@ -235,10 +244,8 @@ public sealed class PythonWorkerTests
             [
                 "-u",
                 scriptPath,
-                "--port",
-                "5050",
-                "--config",
-                @"C:\Users\Alice Smith\My Configs\app config.json",
+                "--name Foo",
+                @"--config ""C:\Users\Alice Smith\My Configs\app config.json""",
                 @"--checkpoint=C:\Users\Alice Smith\Model Weights\best.pth"
             ],
             startInfo.ArgumentList);
@@ -256,7 +263,7 @@ public sealed class PythonWorkerTests
         {
             Name = "LLM",
             PythonScriptPath = "/srv/my workers/llm worker.py",
-            Arguments = ["--type", "llm", "--threads 4"]
+            Arguments = ["--type", "llm", "--threads", "4"]
         };
 
         using var worker = PythonWorkerPool.CreateWorker(config, env);
@@ -281,7 +288,7 @@ public sealed class PythonWorkerTests
     }
 
     [Fact]
-    public void BuildProcessStartInfo_EqualsFlagWithQuotedSpaces_DoesNotRetainLiteralQuotes()
+    public void BuildProcessStartInfo_EqualsFlagWithQuotedSpaces_RetainsLiteralQuotes()
     {
         var env = CreateMockEnv(
             OSPlatform.Windows,
@@ -294,7 +301,7 @@ public sealed class PythonWorkerTests
         var startInfo = worker.BuildProcessStartInfo(0);
 
         Assert.Equal(
-            ["-u", @"C:\workers\infer.py", @"--config=C:\Users\Alice Smith\My Configs\app config.json"],
+            ["-u", @"C:\workers\infer.py", @"--config=""C:\Users\Alice Smith\My Configs\app config.json"""],
             startInfo.ArgumentList);
     }
 
@@ -310,8 +317,13 @@ public sealed class PythonWorkerTests
             .WithArgument("--name=O'Brien")
             .WithArgument("--prompt=Alice's voice")
             .WithArgument("""--json={"a": 1}""")
-            .WithArgument(@"--dir ""C:\My Folder\\"" --mode fast")
-            .WithArgument(@"--posix 'C:\Single Folder\' --flag")
+            .WithArgument("--dir")
+            .WithArgument(@"C:\My Folder\")
+            .WithArgument("--mode")
+            .WithArgument("fast")
+            .WithArgument("--posix")
+            .WithArgument(@"C:\Single Folder\")
+            .WithArgument("--flag")
             .WithArgument("--empty")
             .WithArgument("");
 
@@ -342,7 +354,7 @@ public sealed class PythonWorkerTests
     {
         var winEnv = CreateMockEnv(
             OSPlatform.Windows,
-            files: [@"venv\Scripts\python.exe"],
+            files: [@"C:\repo\venv\Scripts\python.exe"],
             currentDirectory: @"C:\repo");
 
         using var winWorker = new PythonWorker(@"workers\tts_worker.py", @"venv\Scripts\python.exe", "TTS", winEnv);
@@ -354,7 +366,7 @@ public sealed class PythonWorkerTests
 
         var unixEnv = CreateMockEnv(
             OSPlatform.Linux,
-            files: [".venv/bin/python3"],
+            files: ["/srv/repo/.venv/bin/python3"],
             currentDirectory: "/srv/repo");
 
         using var unixWorker = new PythonWorker("workers/tts_worker.py", ".venv/bin/python3", "TTS", unixEnv);
@@ -366,40 +378,28 @@ public sealed class PythonWorkerTests
     }
 
     [Fact]
-    public void Resolve_Unix_RemapsWindowsPythonExePaths_AndChecksExecutableBits()
+    public void Resolve_Unix_NeverSubstitutesAnotherInterpreterForAnExplicitPath()
     {
         var scriptsEnv = CreateMockEnv(
             OSPlatform.Linux,
             files: ["/opt/myvenv/bin/python3", "/usr/bin/python3"],
             pathEnv: "/usr/bin");
 
-        Assert.Equal(
-            "/opt/myvenv/bin/python3",
-            PythonExecutableResolver.Resolve("/opt/myvenv/Scripts/python.exe", "/srv/app.py", scriptsEnv));
-        Assert.Equal(
-            "/opt/myvenv/bin/python3",
-            PythonExecutableResolver.Resolve(@"/opt/myvenv\Scripts\python.exe", "/srv/app.py", scriptsEnv));
+        foreach (var path in new[] { "/opt/myvenv/Scripts/python.exe", @"D:\Deploy\python.exe",
+                     "python.exe", "/missing/bin/python3", "missing" })
+            Assert.Throws<FileNotFoundException>(() =>
+                PythonExecutableResolver.Resolve(path, "/srv/app.py", scriptsEnv));
+    }
 
-        var flatEnv = CreateMockEnv(
-            OSPlatform.OSX,
-            files: ["/opt/py313/bin/python", "/opt/homebrew/bin/python3"]);
-
-        Assert.Equal(
-            "/opt/py313/bin/python",
-            PythonExecutableResolver.Resolve("/opt/py313/python.exe", "/srv/app.py", flatEnv));
-        Assert.Equal(
-            "/opt/homebrew/bin/python3",
-            PythonExecutableResolver.Resolve("python.exe", "/srv/app.py", flatEnv));
-        Assert.Equal(
-            "/opt/homebrew/bin/python3",
-            PythonExecutableResolver.Resolve(@"D:\Deploy\Python313\Scripts\python.exe", "/srv/app.py", flatEnv));
-
-        // Unix IsExecutable filter skips non-executable candidates
+    [Fact]
+    public void Resolve_Unix_SkipsNonExecutableCandidates()
+    {
         var nonExecSet = new HashSet<string>(["/usr/local/bin/python3", "/usr/bin/python3"], StringComparer.Ordinal);
         var execOnlySet = new HashSet<string>(["/usr/bin/python3"], StringComparer.Ordinal);
         var execCheckedEnv = new PythonResolutionEnvironment
         {
             Platform = OSPlatform.Linux,
+            GetFullPath = (path, _) => path,
             FileExists = nonExecSet.Contains,
             DirectoryExists = _ => false,
             IsExecutable = execOnlySet.Contains,
@@ -412,9 +412,8 @@ public sealed class PythonWorkerTests
     }
 
     [Fact]
-    public void Resolve_Windows_HandlesBarePython3_AndSkipsExtensionlessPosixWrappers()
+    public void Resolve_Windows_UsesNativeExecutablesOnly()
     {
-        // Bare "python3" on Windows honors VIRTUAL_ENV and .venv
         var venvEnv = CreateMockEnv(
             OSPlatform.Windows,
             files: [@"C:\envs\demo\Scripts\python.exe"],
@@ -422,9 +421,8 @@ public sealed class PythonWorkerTests
 
         Assert.Equal(
             @"C:\envs\demo\Scripts\python.exe",
-            PythonExecutableResolver.Resolve("python3", @"C:\workers\app.py", venvEnv));
+            PythonExecutableResolver.Resolve("python", @"C:\workers\app.py", venvEnv));
 
-        // Windows PATH skips extensionless Git Bash wrapper and prefers .exe over .cmd/.bat
         var pathEnv = CreateMockEnv(
             OSPlatform.Windows,
             files:
@@ -436,22 +434,21 @@ public sealed class PythonWorkerTests
             ],
             pathEnv: @"C:\Git\usr\bin;C:\Shims;C:\Python313");
 
-        Assert.Equal(
-            @"C:\Python313\python.exe",
+        Assert.Throws<FileNotFoundException>(() =>
             PythonExecutableResolver.Resolve("python3", @"C:\workers\app.py", pathEnv));
         Assert.Equal(
             @"C:\Python313\python.exe",
             PythonExecutableResolver.Resolve("python", @"C:\workers\app.py", pathEnv));
 
-        // Falls back to .cmd when no .exe exists
         var cmdOnlyEnv = CreateMockEnv(
             OSPlatform.Windows,
             files: [@"C:\Git\usr\bin\python", @"C:\Shims\python.cmd"],
             pathEnv: @"C:\Git\usr\bin;C:\Shims");
 
-        Assert.Equal(
-            @"C:\Shims\python.cmd",
+        Assert.Throws<FileNotFoundException>(() =>
             PythonExecutableResolver.Resolve("python", @"C:\workers\app.py", cmdOnlyEnv));
+        Assert.Throws<FileNotFoundException>(() =>
+            PythonExecutableResolver.Resolve(@"C:\Shims\python.cmd", @"C:\workers\app.py", cmdOnlyEnv));
     }
 
     [Fact]

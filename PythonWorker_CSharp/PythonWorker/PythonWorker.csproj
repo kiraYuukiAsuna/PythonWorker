@@ -9,6 +9,8 @@
 
     <ItemGroup>
         <InternalsVisibleTo Include="PythonWorker.Tests" />
+        <None Include="../../PythonWorker_Python/python_worker.py" Link="python_worker.py"
+              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     </ItemGroup>
 
 </Project>
