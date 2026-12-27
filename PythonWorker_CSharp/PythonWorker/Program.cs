@@ -10,4 +10,4 @@ await worker.StartAsync();
 var result = await worker.CallFunctionAsync<JsonElement>(
     "GenerateTTSAudio", new { text = "你好，Python Worker！", voice = "zh-CN-female" });
 
-Console.WriteLine($"TTS 示例返回的元数据（不写入音频文件）{Environment.NewLine}{result}");
+Console.WriteLine($"TTS 示例返回的模拟元数据（不会生成实际音频文件）：{Environment.NewLine}{result}");

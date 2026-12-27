@@ -24,7 +24,7 @@ python -m pip install -r PythonWorker_Python/requirements.txt
 dotnet run --project PythonWorker_CSharp/PythonWorker
 ```
 
-[入口程序](PythonWorker_CSharp/PythonWorker/Program.cs)会启动随构建与发布复制到输出目录的 `python_worker.py`，写入 `sample_rate`，然后调用 `GenerateTTSAudio`。示例输出为模拟元数据，包含 `"sample_rate":24000` 与 `"voice":"zh-CN-female"`，`file_path` 为示例字段，不会在磁盘写入音频文件。
+[入口程序](PythonWorker_CSharp/PythonWorker/Program.cs)会启动随构建与发布复制到输出目录的 `python_worker.py`，写入 `sample_rate`，然后调用 `GenerateTTSAudio`。示例仅返回模拟元数据（包含 `"sample_rate":24000` 与 `"voice":"zh-CN-female"`），其中的 `file_path` 为演示字段，不会在磁盘写入实际音频文件。
 
 | `--type` | 示例函数 | 返回内容 |
 | --- | --- | --- |

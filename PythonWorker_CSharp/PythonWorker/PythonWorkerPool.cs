@@ -69,7 +69,7 @@ public class PythonWorkerPool : IDisposable
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
                 if (_workers.ContainsKey(snapshot.Name))
-                    throw new InvalidOperationException($"Worker '{snapshot.Name}' 已注册。");
+                    throw new InvalidOperationException($"Worker '{snapshot.Name}' 已存在，请勿重复注册。");
 
                 entry = new Registration(snapshot, worker, tcs.Task);
                 _workers.Add(snapshot.Name, entry);
@@ -213,7 +213,7 @@ public class PythonWorkerPool : IDisposable
             if (entry.Ready.IsCompleted && !entry.Worker.IsHealthy)
             {
                 if (!entry.Config.AutoRestart || entry.RestartCount >= entry.Config.MaxRestartAttempts)
-                    throw new PythonWorkerException($"Worker '{workerName}' 已停止，自动重启已禁用或达到上限。");
+                    throw new PythonWorkerException($"Worker '{workerName}' 已停止，且未启用自动重启或已达到最大重启次数。");
                 (previousWorker, newWorker, tcs) = BeginRestartLocked(entry, automatic: true);
                 restartEntry = entry;
             }
@@ -261,7 +261,7 @@ public class PythonWorkerPool : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         return _workers.TryGetValue(name, out var entry)
             ? entry
-            : throw new InvalidOperationException($"Worker '{name}' 未注册。");
+            : throw new InvalidOperationException($"找不到已注册的 Worker '{name}'。");
     }
 
     private static (PythonWorker PreviousWorker, PythonWorker NewWorker, TaskCompletionSource<PythonWorker> ReadySource)
@@ -354,7 +354,7 @@ public class PythonWorkerPool : IDisposable
             }
         }
         if (errors != null)
-            throw new AggregateException("部分 Worker 未能正常停止。", errors);
+            throw new AggregateException("释放进程池时，部分 Worker 未能正常停止。", errors);
     }
 }
 

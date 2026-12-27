@@ -77,7 +77,7 @@ public class PythonWorker : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_startup != null || _process is { HasExited: false })
-            throw new InvalidOperationException($"Worker '{WorkerName}' 正在启动或已运行。");
+            throw new InvalidOperationException($"Worker '{WorkerName}' 正在启动或已在运行中，无法重复操作。");
     }
 
     /// <summary>原样追加一个 argv 元素。选项和值分两次传入。</summary>
@@ -85,7 +85,7 @@ public class PythonWorker : IDisposable
     {
         ArgumentNullException.ThrowIfNull(arg);
         if (arg == "--port" || arg.StartsWith("--port=", StringComparison.Ordinal))
-            throw new ArgumentException("请通过 StartAsync(port: ...) 指定端口。", nameof(arg));
+            throw new ArgumentException("请通过 StartAsync(port: ...) 指定端口，不要在额外参数中传入 --port。", nameof(arg));
 
         lock (_sync)
         {
@@ -184,7 +184,7 @@ public class PythonWorker : IDisposable
                     {
                         startup.Token.ThrowIfCancellationRequested();
                         if (_process is not { HasExited: false })
-                            throw new PythonWorkerException($"Worker '{WorkerName}' 在初始化期间退出。");
+                            throw new PythonWorkerException($"Worker '{WorkerName}' 在初始化过程中意外退出。");
                         _port = boundPort;
                     }
                     return;
@@ -194,7 +194,7 @@ public class PythonWorker : IDisposable
                     CleanupProcess();
                     startup.Token.ThrowIfCancellationRequested();
                     if (attempt >= maxRetries)
-                        throw new PythonWorkerException($"Worker '{WorkerName}' 启动失败（共 {attempt} 次）: {ex.Message}", ex);
+                        throw new PythonWorkerException($"Worker '{WorkerName}' 启动失败（已尝试 {attempt} 次）：{ex.Message}", ex);
                     await Task.Delay(retryDelay, startup.Token).ConfigureAwait(false);
                 }
             }
@@ -211,7 +211,7 @@ public class PythonWorker : IDisposable
         var env = _resolutionEnvironment ?? new PythonResolutionEnvironment();
         var script = env.GetFullPath(_pythonScriptPath, env.CurrentDirectory);
         if (!env.FileExists(script))
-            throw new FileNotFoundException($"Python 脚本不存在: {script}", script);
+            throw new FileNotFoundException($"找不到 Python 脚本：{script}", script);
         var info = BuildProcessStartInfo(port);
 
         var process = new Process { StartInfo = info, EnableRaisingEvents = true };
@@ -229,7 +229,7 @@ public class PythonWorker : IDisposable
                 if (!int.TryParse(line.AsSpan(prefix.Length), NumberStyles.None, CultureInfo.InvariantCulture,
                         out int actualPort) || actualPort is < 1 or > 65535 || (port != 0 && actualPort != port))
                 {
-                    reportedPort.TrySetResult((0, $"Worker '{WorkerName}' 报告了无效端口。"));
+                    reportedPort.TrySetResult((0, $"Worker '{WorkerName}' 返回了无效的监听端口。"));
                     return;
                 }
                 reportedPort.TrySetResult((actualPort, null));
@@ -262,7 +262,7 @@ public class PythonWorker : IDisposable
             {
                 token.ThrowIfCancellationRequested();
                 if (!process.Start())
-                    throw new PythonWorkerException($"Worker '{WorkerName}' 无法启动进程。");
+                    throw new PythonWorkerException($"无法启动 Worker '{WorkerName}' 的 Python 进程。");
             }
             catch
             {
@@ -282,7 +282,7 @@ public class PythonWorker : IDisposable
         }
         catch (TimeoutException ex)
         {
-            throw new PythonWorkerException($"Worker '{WorkerName}' 在 60 秒内未报告监听端口。", ex);
+            throw new PythonWorkerException($"等待 Worker '{WorkerName}' 报告监听端口超时（超过 60 秒）。", ex);
         }
 
         token.ThrowIfCancellationRequested();
@@ -308,7 +308,7 @@ public class PythonWorker : IDisposable
 
             string codeText = exitCode.HasValue ? exitCode.Value.ToString(CultureInfo.InvariantCulture) : "unknown";
             lock (errors)
-                throw new PythonWorkerException($"Worker '{WorkerName}' 在报告端口前退出 ({codeText})。{errors}");
+                throw new PythonWorkerException($"Worker '{WorkerName}' 在报告端口前已退出 ({codeText})。{errors}");
         }
 
         var (boundPort, error) = await reportedPort.Task.ConfigureAwait(false);
@@ -327,11 +327,11 @@ public class PythonWorker : IDisposable
             {
                 var health = await SendAsync(url, "/health", HttpMethod.Get, null, probe.Token).ConfigureAwait(false);
                 if (!health.TryGetProperty("status", out var status) || status.GetString() != "healthy")
-                    throw new PythonWorkerException($"Worker '{WorkerName}' 健康检查失败。");
+                    throw new PythonWorkerException($"Worker '{WorkerName}' 健康检查未通过。");
             }
             catch (OperationCanceledException ex) when (!token.IsCancellationRequested)
             {
-                throw new PythonWorkerException($"Worker '{WorkerName}' 健康检查超时。", ex);
+                throw new PythonWorkerException($"Worker '{WorkerName}' 健康检查超时（30 秒内未响应）。", ex);
             }
         }
         if (_globalVariables.Count > 0)
@@ -347,9 +347,9 @@ public class PythonWorker : IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_port == 0)
-                throw new InvalidOperationException($"Worker '{WorkerName}' 未就绪，请先等待 StartAsync() 完成。");
+                throw new InvalidOperationException($"Worker '{WorkerName}' 尚未就绪，请先等待 StartAsync() 完成。");
             if (_process is not { HasExited: false })
-                throw new PythonWorkerException($"Worker '{WorkerName}' 进程已退出。");
+                throw new PythonWorkerException($"Worker '{WorkerName}' 进程已退出，请重新启动后再调用。");
             return BaseUrl(_port);
         }
     }
@@ -375,7 +375,7 @@ public class PythonWorker : IDisposable
         var response = await SendAsync(GetReadyUrl(), "/call", HttpMethod.Post, body, cancellationToken)
             .ConfigureAwait(false);
         if (!response.TryGetProperty("result", out var result))
-            throw new PythonWorkerException($"函数 '{functionName}' 的响应缺少 result。");
+            throw new PythonWorkerException($"调用函数 '{functionName}' 成功，但响应中缺少 result 字段。");
         return result.Deserialize<T>(JsonOptions)!;
     }
 
@@ -385,7 +385,7 @@ public class PythonWorker : IDisposable
             .ConfigureAwait(false);
         if (response.TryGetProperty("functions", out var functions) && functions.Deserialize<List<string>>() is { } names)
             return names;
-        throw new PythonWorkerException("Worker 的响应缺少函数列表。");
+        throw new PythonWorkerException("Worker 响应中缺少 functions 函数列表。");
     }
 
     private async Task<JsonElement> SendAsync(string url, string path, HttpMethod method, object? body,
@@ -426,7 +426,7 @@ public class PythonWorker : IDisposable
         }
         catch (HttpRequestException ex)
         {
-            throw new PythonWorkerException($"无法与 Worker '{WorkerName}' 通信: {ex.Message}", ex);
+            throw new PythonWorkerException($"无法连接到 Worker '{WorkerName}'：{ex.Message}", ex);
         }
         catch (OperationCanceledException ex) when (!token.IsCancellationRequested)
         {

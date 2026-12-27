@@ -97,7 +97,7 @@ namespace PythonWorkerManager
             value.Contains('/') || (isWindows && (value.Contains('\\') || value.Contains(':')));
 
         private static FileNotFoundException Missing(string name) =>
-            new($"找不到可执行的 Python 解释器: {name}", name);
+            new($"找不到可执行的 Python 解释器“{name}”。请确认已安装 Python，或通过 pythonExecutable 参数 / VIRTUAL_ENV 指定路径。", name);
 
         private static string? ProbeDirectory(string root, PythonResolutionEnvironment env, string[] names)
         {
